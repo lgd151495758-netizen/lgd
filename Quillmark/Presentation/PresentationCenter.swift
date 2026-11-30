@@ -6,6 +6,11 @@ protocol PresentationContentSource: AnyObject {
     var presentationView: UIView { get }
     /// `true` for interactive HTML pages that may run JS/CSS/canvas animations; `false` for static PDFs.
     var prefersContinuousProjectionRefresh: Bool { get }
+    /// `true` while the source is in a sensitive interactive state (e.g. active `WKWebView`
+    /// pinch-to-zoom) where dispatching cross-process snapshots can stall the rendering engine.
+    var shouldDeferProjectionCapture: Bool { get }
+    /// Minimum interval (seconds) between consecutive captures for this source (`0` uses loop default).
+    var minimumProjectionCaptureInterval: TimeInterval { get }
     /// Called when the external display connects, disconnects, resizes, or changes fill mode.
     func presentationViewportDidChange()
     /// Captures the visible document content asynchronously on the main thread.
@@ -14,6 +19,49 @@ protocol PresentationContentSource: AnyObject {
 
 extension PresentationContentSource {
     var prefersContinuousProjectionRefresh: Bool { false }
+    var shouldDeferProjectionCapture: Bool { false }
+    var minimumProjectionCaptureInterval: TimeInterval { 0 }
+}
+
+/// Adaptive backpressure for external-display frame captures so slow `WKWebView.takeSnapshot`
+/// calls never pile up inside WebKit's GPU/IPC queue and freeze the page.
+enum ProjectionCaptureBackpressure {
+    /// Hard watchdog (seconds) in case WebContent terminates without firing the snapshot callback.
+    static let inFlightWatchdogSeconds: TimeInterval = 6.0
+    /// Captures slower than this threshold insert a proportional cooldown before the next capture.
+    static let slowCaptureThreshold: TimeInterval = 0.08
+    /// Upper bound on cooldown after a slow snapshot so the external display still stays responsive.
+    static let maxCooldownSeconds: TimeInterval = 0.75
+
+    static func cooldown(forCaptureDuration duration: TimeInterval) -> TimeInterval {
+        guard duration >= slowCaptureThreshold else { return 0 }
+        return min(duration * 1.5, maxCooldownSeconds)
+    }
+
+    static func canStartCapture(isCapturing: Bool,
+                                inFlightElapsed: TimeInterval,
+                                now: TimeInterval,
+                                nextAllowedCaptureAt: TimeInterval,
+                                sourceMinInterval: TimeInterval,
+                                sinceLastDispatch: TimeInterval,
+                                shouldDefer: Bool,
+                                force: Bool) -> Bool {
+        if shouldDefer {
+            return false
+        }
+        if isCapturing {
+            return inFlightElapsed >= inFlightWatchdogSeconds
+        }
+        if !force {
+            if now < nextAllowedCaptureAt {
+                return false
+            }
+            if sourceMinInterval > 0 && sinceLastDispatch < sourceMinInterval {
+                return false
+            }
+        }
+        return true
+    }
 }
 
 /// Pure decision policy for adaptive projection capture rate so iPad Air 4 stays cool during
@@ -339,6 +387,7 @@ final class PresentationCenter: ObservableObject {
     private var currentLoopMode: ProjectionRefreshDecision.Mode = .active
     private var lastActivityAt: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     private var lastCaptureDispatchedAt: CFAbsoluteTime = 0
+    private var nextAllowedCaptureAt: CFAbsoluteTime = 0
     private var needsFrameCapture = false
     private var isCapturingFrame = false
     private var captureStartedAt: CFAbsoluteTime = 0
@@ -555,7 +604,7 @@ final class PresentationCenter: ObservableObject {
         externalScreen = nil
         presenter = nil
         attachmentKind = .none
-        isCapturingFrame = false
+        cancelInFlightCapture()
         isExternalDisplayConnected = false
         if isFrozen {
             isFrozen = false
@@ -568,6 +617,7 @@ final class PresentationCenter: ObservableObject {
 
     func setContentSource(_ source: PresentationContentSource) {
         contentSource = source
+        cancelInFlightCapture()
         scanDisplays()
         source.presentationViewportDidChange()
         updateOverlayVisibility()
@@ -580,6 +630,7 @@ final class PresentationCenter: ObservableObject {
     func clearContentSource(_ source: PresentationContentSource) {
         guard contentSource === source else { return }
         contentSource = nil
+        cancelInFlightCapture()
         liveOverlay = .empty
         presenter?.updateLiveOverlay(.empty)
         // CRITICAL: Never auto-unfreeze when returning to the Library! Teachers freeze the big
@@ -621,6 +672,14 @@ final class PresentationCenter: ObservableObject {
         guard presenter != nil, !isFrozen else { return }
         needsFrameCapture = true
         markContentActive()
+    }
+
+    /// Resets in-flight capture tracking (e.g. after WebKit WebContent termination or tab switch)
+    /// so stale callbacks are ignored and subsequent refreshes are never blocked.
+    func cancelInFlightCapture() {
+        captureRequestToken &+= 1
+        isCapturingFrame = false
+        nextAllowedCaptureAt = 0
     }
 
     private func filteredOverlay(_ state: LiveOverlayState) -> LiveOverlayState {
@@ -732,13 +791,28 @@ final class PresentationCenter: ObservableObject {
     private func captureNextFrame(force: Bool = false) {
         guard let presenter, !isFrozen else { return }
         let now = CFAbsoluteTimeGetCurrent()
-        if isCapturingFrame {
-            if !force && now - captureStartedAt < 2.0 { return }
-            if force && now - captureStartedAt < 1.0 {
-                // Keep the forced request queued so the very next tick after this snapshot finishes captures it.
+        let shouldDefer = contentSource?.shouldDeferProjectionCapture ?? false
+        let sourceMinInterval = contentSource?.minimumProjectionCaptureInterval ?? 0
+        let canStart = ProjectionCaptureBackpressure.canStartCapture(
+            isCapturing: isCapturingFrame,
+            inFlightElapsed: max(0, now - captureStartedAt),
+            now: now,
+            nextAllowedCaptureAt: nextAllowedCaptureAt,
+            sourceMinInterval: sourceMinInterval,
+            sinceLastDispatch: max(0, now - lastCaptureDispatchedAt),
+            shouldDefer: shouldDefer,
+            force: force
+        )
+        if !canStart {
+            if force {
+                // Keep explicit refresh requests queued so the very next tick after pinch ends or
+                // the in-flight snapshot completes captures the latest state without IPC pileup.
                 needsFrameCapture = true
-                return
             }
+            return
+        }
+        if isCapturingFrame {
+            // Hard watchdog expired (e.g. WebContent process died without invoking completion).
             isCapturingFrame = false
         }
         lastCaptureDispatchedAt = now
@@ -752,12 +826,16 @@ final class PresentationCenter: ObservableObject {
             presenter.setStandbyVisible(false)
             captureRequestToken &+= 1
             let token = captureRequestToken
+            let startedAt = now
             isCapturingFrame = true
-            captureStartedAt = now
+            captureStartedAt = startedAt
             source.capturePresentationFrame { [weak self] image, size in
                 guard let self else { return }
                 guard self.captureRequestToken == token else { return }
+                let finishedAt = CFAbsoluteTimeGetCurrent()
                 self.isCapturingFrame = false
+                let cd = ProjectionCaptureBackpressure.cooldown(forCaptureDuration: max(0, finishedAt - startedAt))
+                self.nextAllowedCaptureAt = cd > 0 ? (finishedAt + cd) : 0
                 if self.needsFrameCapture && !self.isFrozen {
                     self.markContentActive()
                 }
@@ -776,13 +854,17 @@ final class PresentationCenter: ObservableObject {
         if let source = contentSource, source.presentationView.window === mainWindow {
             captureRequestToken &+= 1
             let token = captureRequestToken
+            let startedAt = now
             isCapturingFrame = true
-            captureStartedAt = now
+            captureStartedAt = startedAt
             let contentFrame = source.presentationView.convert(source.presentationView.bounds, to: mainWindow)
             source.capturePresentationFrame { [weak self] contentImage, _ in
                 guard let self else { return }
                 guard self.captureRequestToken == token else { return }
+                let finishedAt = CFAbsoluteTimeGetCurrent()
                 self.isCapturingFrame = false
+                let cd = ProjectionCaptureBackpressure.cooldown(forCaptureDuration: max(0, finishedAt - startedAt))
+                self.nextAllowedCaptureAt = cd > 0 ? (finishedAt + cd) : 0
                 if self.needsFrameCapture && !self.isFrozen {
                     self.markContentActive()
                 }

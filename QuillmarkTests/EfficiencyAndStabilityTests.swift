@@ -1,5 +1,6 @@
 import CoreGraphics
 import UIKit
+import WebKit
 import XCTest
 @testable import Quillmark
 
@@ -678,5 +679,68 @@ final class EfficiencyAndStabilityTests: XCTestCase {
         } else {
             XCTFail("Expected translated protractor geometry aid")
         }
+    }
+
+    // MARK: 14. HTML Zoom Cap, Projection Capture Backpressure & OOM Recovery
+
+    @MainActor
+    func testProjectionBackpressureZoomCapAndWebContentCrashRecovery() throws {
+        // 1. Active WKWebView pinch-to-zoom defers snapshots even when forced (no WebKit stall).
+        XCTAssertFalse(ProjectionCaptureBackpressure.canStartCapture(
+            isCapturing: false, inFlightElapsed: 0, now: 10, nextAllowedCaptureAt: 0,
+            sourceMinInterval: 0.08, sinceLastDispatch: 1.0, shouldDefer: true, force: true
+        ))
+
+        // 2. Slow in-flight takeSnapshot never piles up concurrent IPC calls until watchdog expires.
+        XCTAssertFalse(ProjectionCaptureBackpressure.canStartCapture(
+            isCapturing: true, inFlightElapsed: 2.5, now: 10, nextAllowedCaptureAt: 0,
+            sourceMinInterval: 0.08, sinceLastDispatch: 2.5, shouldDefer: false, force: true
+        ))
+        XCTAssertTrue(ProjectionCaptureBackpressure.canStartCapture(
+            isCapturing: true, inFlightElapsed: ProjectionCaptureBackpressure.inFlightWatchdogSeconds + 0.1,
+            now: 16, nextAllowedCaptureAt: 0, sourceMinInterval: 0.08, sinceLastDispatch: 6.1,
+            shouldDefer: false, force: false
+        ))
+
+        // 3. Slow snapshot induces bounded cooldown; fast snapshot imposes zero cooldown.
+        XCTAssertEqual(ProjectionCaptureBackpressure.cooldown(forCaptureDuration: 0.03), 0, accuracy: 0.0001)
+        XCTAssertEqual(ProjectionCaptureBackpressure.cooldown(forCaptureDuration: 0.20), 0.30, accuracy: 0.0001)
+        XCTAssertEqual(ProjectionCaptureBackpressure.cooldown(forCaptureDuration: 2.0),
+                       ProjectionCaptureBackpressure.maxCooldownSeconds, accuracy: 0.0001)
+        XCTAssertFalse(ProjectionCaptureBackpressure.canStartCapture(
+            isCapturing: false, inFlightElapsed: 0, now: 10.1, nextAllowedCaptureAt: 10.3,
+            sourceMinInterval: 0.08, sinceLastDispatch: 0.2, shouldDefer: false, force: false
+        ))
+        XCTAssertFalse(ProjectionCaptureBackpressure.canStartCapture(
+            isCapturing: false, inFlightElapsed: 0, now: 10.5, nextAllowedCaptureAt: 0,
+            sourceMinInterval: 0.125, sinceLastDispatch: 0.05, shouldDefer: false, force: false
+        ))
+        XCTAssertTrue(ProjectionCaptureBackpressure.canStartCapture(
+            isCapturing: false, inFlightElapsed: 0, now: 10.5, nextAllowedCaptureAt: 0,
+            sourceMinInterval: 0.125, sinceLastDispatch: 0.05, shouldDefer: false, force: true
+        ))
+
+        // 4. WebInkBridge caps maximumZoomScale cleanly.
+        let bridge = WebInkBridge(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+        XCTAssertGreaterThanOrEqual(WebInkBridge.maxAllowedZoomScale, 2.0)
+        XCTAssertLessThanOrEqual(WebInkBridge.maxAllowedZoomScale, 4.0)
+        XCTAssertEqual(bridge.webView.scrollView.maximumZoomScale, WebInkBridge.maxAllowedZoomScale, accuracy: 0.001)
+
+        // 5. WebContent OOM termination resets saved zoomScale to 1.0 so reload cannot crash-loop.
+        let staged = root.appendingPathComponent("html-src", isDirectory: true)
+        try FileManager.default.createDirectory(at: staged, withIntermediateDirectories: true)
+        try "<!doctype html><html><body><p>ok</p></body></html>".write(
+            to: staged.appendingPathComponent("index.html"), atomically: true, encoding: .utf8
+        )
+        let meta = try library.createDocument(title: "zoom-oom", pdfData: nil, layout: .live,
+                                              sourceKind: .htmlFile, sourceURL: "index.html",
+                                              stagedSource: staged, sourceEntry: "index.html")
+        let session = DocumentSession(meta: meta, library: library, tool: ToolSettings())
+        session.updateViewport(ViewportState(offsetX: 120, offsetY: 600, zoomScale: 3.5, pageIndex: nil))
+        let vc = WebEditorViewController(session: session, library: library)
+        vc.loadViewIfNeeded()
+        vc.webViewWebContentProcessDidTerminate(vc.exportBridge.webView)
+        XCTAssertEqual(session.savedViewport?.zoomScale ?? -1, 1.0, accuracy: 0.001,
+                       "OOM recovery must reset zoomScale to 1.0 to avoid deep-zoom reload crash loops")
     }
 }

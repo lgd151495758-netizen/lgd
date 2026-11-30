@@ -18,8 +18,11 @@
   layer.style.cssText = 'position:absolute;left:0;top:0;width:0;height:0;margin:0;padding:0;border:0;' +
     'overflow:visible;pointer-events:none;';
 
-  var strokes = new Map(); // id -> { svg, anchor, el }
+  var strokes = new Map(); // id -> { svg, anchor, el, lastDisplay, lastTransform, lastResolveVersion }
   var scheduled = false;
+  var throttleTimer = 0;
+  var domMutationVersion = 0;
+  var resolveCount = 0;
   var lastReport = '';
   var resizeObserver = null;
   var observed = new WeakSet();
@@ -57,6 +60,7 @@
   }
 
   function resolve(anchor) {
+    resolveCount++;
     if (!anchor || anchor.selector === 'body') { return document.body; }
     var el = null;
     try { el = document.querySelector(anchor.selector); } catch (e) { el = null; }
@@ -64,7 +68,10 @@
     if (anchor.fingerprint) {
       var candidates = document.getElementsByTagName(anchor.tag || '*');
       for (var i = 0; i < candidates.length; i++) {
-        if (!layer.contains(candidates[i]) && normText(candidates[i]) === anchor.fingerprint) { return candidates[i]; }
+        var cand = candidates[i];
+        var tag = cand.tagName;
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') { continue; }
+        if (!layer.contains(cand) && normText(cand) === anchor.fingerprint) { return cand; }
       }
     }
     return el;
@@ -88,17 +95,41 @@
     }
   }
 
+  function anchorKey(anchor) {
+    if (!anchor) { return 'body'; }
+    return (anchor.selector || '') + '\0' + (anchor.tag || '') + '\0' + (anchor.fingerprint || '');
+  }
+
   function layout() {
     scheduled = false;
     if (!document.body) { return; }
+    if (strokes.size === 0) {
+      if (lastReport !== '' && lastReport !== '{}') {
+        lastReport = '{}';
+        post({ type: 'layout', strokes: {} });
+      }
+      return;
+    }
     ensureLayer();
     var origin = docRect(layer);
     var cache = new Map();
+    var resolveCache = new Map();
     var report = {};
     strokes.forEach(function (s, id) {
       if (!s.el || !s.el.isConnected) {
-        s.el = resolve(s.anchor);
-        observe(s.el);
+        if (s.lastResolveVersion !== domMutationVersion) {
+          var key = anchorKey(s.anchor);
+          if (resolveCache.has(key)) {
+            s.el = resolveCache.get(key);
+          } else {
+            s.el = resolve(s.anchor);
+            resolveCache.set(key, s.el);
+          }
+          s.lastResolveVersion = domMutationVersion;
+          observe(s.el);
+        } else {
+          s.el = null;
+        }
       }
       var info = cache.get(s.el);
       if (!info) {
@@ -130,10 +161,19 @@
   }
 
   function schedule() {
+    if (strokes.size === 0) { return; }
     if (!scheduled) {
       scheduled = true;
       requestAnimationFrame(layout);
     }
+  }
+
+  function scheduleThrottled() {
+    if (strokes.size === 0 || scheduled || throttleTimer) { return; }
+    throttleTimer = setTimeout(function () {
+      throttleTimer = 0;
+      schedule();
+    }, 120);
   }
 
   function makeSVG(stroke) {
@@ -230,7 +270,7 @@
         if (old) { old.svg.remove(); }
         var svg = makeSVG(stroke);
         layer.appendChild(svg);
-        strokes.set(stroke.id, { svg: svg, anchor: stroke.anchor, el: null, lastDisplay: null, lastTransform: null });
+        strokes.set(stroke.id, { svg: svg, anchor: stroke.anchor, el: null, lastDisplay: null, lastTransform: null, lastResolveVersion: -1 });
       });
       if (ops.order) {
         // Minimal-diff DOM reordering: only insert moved/new SVGs instead of re-appending every stroke.
@@ -255,6 +295,7 @@
       return JSON.parse(lastReport || '{}');
     },
     count: function () { return strokes.size; },
+    resolveCount: function () { return resolveCount; },
     setImageTapGuard: function (enabled) {
       imageTapGuardEnabled = !!enabled;
       lastGuardTap = { el: null, time: 0, x: 0, y: 0 };
@@ -397,6 +438,11 @@
     return null;
   }
 
+  function sameGuardGroup(a, b) {
+    if (!a || !b) { return false; }
+    return a === b || (a.contains && a.contains(b)) || (b.contains && b.contains(a));
+  }
+
   function handleImageTapGuard(e) {
     if (!imageTapGuardEnabled || e.defaultPrevented) { return; }
     var guarded = findGuardedMediaTarget(e.target);
@@ -407,7 +453,7 @@
     var y = typeof e.clientY === 'number' ? e.clientY : 0;
     var dx = x - lastGuardTap.x;
     var dy = y - lastGuardTap.y;
-    var isDoubleTap = (lastGuardTap.el === guarded) &&
+    var isDoubleTap = sameGuardGroup(lastGuardTap.el, guarded) &&
       ((now - lastGuardTap.time) <= DOUBLE_TAP_MS) &&
       ((dx * dx + dy * dy) <= DOUBLE_TAP_DIST_SQ);
 
@@ -426,11 +472,44 @@
   }
   window.addEventListener('click', handleImageTapGuard, { capture: true });
 
+  function hasElementNodes(list) {
+    if (!list || !list.length) { return false; }
+    for (var j = 0; j < list.length; j++) {
+      if (list[j] && list[j].nodeType === 1) { return true; }
+    }
+    return false;
+  }
+
   // Re-place ink whenever the page may have moved. Mutations of our own layer are ignored.
+  // Pure text/readout churn (e.g. 60fps 3D angle readouts) is throttled and never invalidates
+  // detached anchor resolution caches.
   new MutationObserver(function (records) {
+    var hasPageMutation = false;
+    var hasElementTreeChange = false;
+    var hasLayoutMutation = false;
     for (var i = 0; i < records.length; i++) {
-      var target = records[i].target;
-      if (target !== layer && !layer.contains(target)) { schedule(); return; }
+      var r = records[i];
+      var target = r.target;
+      if (target === layer || layer.contains(target)) { continue; }
+      hasPageMutation = true;
+      if (r.type === 'childList') {
+        var addedEl = hasElementNodes(r.addedNodes);
+        var removedEl = hasElementNodes(r.removedNodes);
+        if (addedEl) { hasElementTreeChange = true; }
+        if (addedEl || removedEl) { hasLayoutMutation = true; }
+      } else if (r.type === 'attributes') {
+        hasLayoutMutation = true;
+        if (r.attributeName === 'id' || r.attributeName === 'class') {
+          hasElementTreeChange = true;
+        }
+      }
+    }
+    if (hasElementTreeChange) { domMutationVersion++; }
+    if (!hasPageMutation) { return; }
+    if (hasLayoutMutation) {
+      schedule();
+    } else {
+      scheduleThrottled();
     }
   }).observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
   if (window.ResizeObserver) {
@@ -438,13 +517,13 @@
     resizeObserver.observe(document.documentElement);
   }
   window.addEventListener('resize', schedule);
-  document.addEventListener('scroll', schedule, true);
+  document.addEventListener('scroll', scheduleThrottled, { capture: true, passive: true });
   document.addEventListener('load', schedule, true);
   document.addEventListener('transitionend', schedule, true);
   document.addEventListener('animationend', schedule, true);
   document.addEventListener('toggle', schedule, true);
 
-  // Wake smart projection to full 24fps during live finger interaction with canvas/sliders/buttons.
+  // Wake smart projection to full fps during live finger interaction with canvas/sliders/buttons.
   var lastActivityPost = 0;
   function notifyActivity() {
     var now = Date.now();
@@ -459,12 +538,10 @@
   }, { passive: true, capture: true });
   window.addEventListener('input', notifyActivity, { passive: true, capture: true });
 
-  // Prevent WebKit text selection / Scribble from reacting to Apple Pencil touches.
+  // Prevent WebKit text selection from reacting to Apple Pencil without installing a non-passive
+  // `touchstart` listener on `window` (which would disable WebKit's compositor async scroll/pinch).
   window.addEventListener('pointerdown', function (e) {
     if (e.pointerType === 'pen') { e.preventDefault(); }
-  }, { passive: false, capture: true });
-  window.addEventListener('touchstart', function (e) {
-    if (e.touches && e.touches.length === 1 && e.touches[0].touchType === 'stylus') { e.preventDefault(); }
   }, { passive: false, capture: true });
 
   ensureLayer();

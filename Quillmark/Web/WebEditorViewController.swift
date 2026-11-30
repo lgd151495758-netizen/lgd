@@ -36,6 +36,10 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
     private let geometryCache = StrokeGeometryCache()
     private var cancellables = Set<AnyCancellable>()
     private var documentURL: URL?
+    private var viewportRecordWork: DispatchWorkItem?
+    private var scrollSettleWork: DispatchWorkItem?
+    private var webContentCrashCount: Int = 0
+    private var lastWebContentCrashAt: CFAbsoluteTime = 0
     private var webViewHeightConstraint: NSLayoutConstraint?
     private var presentationViewport = PresentationViewport(contentHeight: 0, extraBottomInset: 0, captureRect: .zero)
     private var captureOriginY: CGFloat = 0
@@ -156,6 +160,8 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
     deinit {
         stopLaserLoop()
         holdTimer?.cancel()
+        viewportRecordWork?.cancel()
+        scrollSettleWork?.cancel()
     }
 
     override func viewDidLoad() {
@@ -279,6 +285,7 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
 
         bridge.onReady = { [weak self] in
             self?.applyGestureRules()
+            self?.applyZoomLimits()
             self?.pushStrokes()
             self?.restoreSavedViewportIfNeeded()
         }
@@ -404,21 +411,16 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
             .store(in: &cancellables)
         webView.scrollView.publisher(for: \.contentOffset)
             .sink { [weak self] _ in
-                self?.refreshSelectedShapeOverlay()
-                self?.refreshLassoSelectionOverlay()
-                self?.recordCurrentViewport()
-                PresentationCenter.shared.markContentActive()
+                self?.handleScrollOrZoomChanged()
             }
             .store(in: &cancellables)
         webView.scrollView.publisher(for: \.zoomScale)
             .sink { [weak self] _ in
-                self?.refreshSelectedShapeOverlay()
-                self?.refreshLassoSelectionOverlay()
-                self?.recordCurrentViewport()
-                PresentationCenter.shared.markContentActive()
+                self?.handleScrollOrZoomChanged()
             }
             .store(in: &cancellables)
 
+        applyZoomLimits()
         loadDocument()
     }
 
@@ -445,7 +447,11 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
         clampGeometryAidsToBounds()
         refreshSelectedShapeOverlay()
         refreshLassoSelectionOverlay()
-        applyGestureRules()
+        let sv = webView.scrollView
+        if !sv.isZooming && !sv.isDragging {
+            applyGestureRules()
+            applyZoomLimits()
+        }
     }
 
     private func syncGeometryAidTarget() {
@@ -491,6 +497,8 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
         super.viewWillDisappear(animated)
         stopLaserLoop()
         holdTimer?.cancel()
+        viewportRecordWork?.cancel()
+        scrollSettleWork?.cancel()
         scratchpadPanel.canvas.deactivate()
         saveStateNow()
         guard !isManagedByTabDeck else { return }
@@ -506,6 +514,7 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
         if active {
             updatePresentationViewport(focusY: nil)
             applyGestureRules()
+            applyZoomLimits()
             PresentationCenter.shared.setContentSource(self)
             pushPresentationOverlay()
         } else {
@@ -515,6 +524,10 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
             laserFrame = .empty
             holdTimer?.cancel()
             holdTimer = nil
+            viewportRecordWork?.cancel()
+            viewportRecordWork = nil
+            scrollSettleWork?.cancel()
+            scrollSettleWork = nil
             scratchpadPanel.canvas.deactivate()
             scratchpadLiveOverlay = nil
             if releasePresentation {
@@ -524,6 +537,8 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
     }
 
     func saveStateNow() {
+        viewportRecordWork?.cancel()
+        viewportRecordWork = nil
         recordCurrentViewport()
         session.saveNow()
         if isTabActive, !view.isHidden, webView.bounds.width > 0 {
@@ -531,14 +546,64 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
         }
     }
 
+    private func handleScrollOrZoomChanged() {
+        refreshSelectedShapeOverlay()
+        refreshLassoSelectionOverlay()
+        scheduleViewportRecord()
+        let sv = webView.scrollView
+        if !sv.isZooming && !sv.isZoomBouncing {
+            PresentationCenter.shared.markContentActive()
+        }
+        if PresentationCenter.shared.isExternalDisplayConnected {
+            scheduleScrollSettleRefresh()
+        }
+    }
+
+    private func scheduleViewportRecord() {
+        guard hasRestoredViewport, !isRestoringViewport else { return }
+        viewportRecordWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.recordCurrentViewport()
+        }
+        viewportRecordWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    private func scheduleScrollSettleRefresh() {
+        scrollSettleWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isTabActive else { return }
+            guard PresentationCenter.shared.isExternalDisplayConnected else { return }
+            let sv = self.webView.scrollView
+            if sv.isTracking || sv.isDragging || sv.isDecelerating || sv.isZooming || sv.isZoomBouncing {
+                self.scheduleScrollSettleRefresh()
+                return
+            }
+            self.applyZoomLimits()
+            PresentationCenter.shared.requestFrameRefresh()
+        }
+        scrollSettleWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
+    }
+
+    private func applyZoomLimits() {
+        let sv = webView.scrollView
+        guard !sv.isZooming && !sv.isZoomBouncing else { return }
+        let cap = WebInkBridge.maxAllowedZoomScale
+        if sv.maximumZoomScale > cap || sv.maximumZoomScale < 1.0 {
+            sv.maximumZoomScale = cap
+        }
+    }
+
     private func recordCurrentViewport() {
         guard hasRestoredViewport, !isRestoringViewport,
               webView.bounds.width > 0, webView.scrollView.contentSize.height > 0 else { return }
         let sv = webView.scrollView
+        let safeZoom = min(max(sv.zoomScale, 0.5), WebInkBridge.maxAllowedZoomScale)
         session.updateViewport(ViewportState(
             offsetX: sv.contentOffset.x,
             offsetY: sv.contentOffset.y,
-            zoomScale: sv.zoomScale,
+            zoomScale: safeZoom,
             pageIndex: nil
         ))
     }
@@ -556,9 +621,11 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
     private func applySavedViewport(_ saved: ViewportState, allowRetry: Bool) {
         DispatchQueue.main.asyncAfter(deadline: .now() + (allowRetry ? 0.12 : 0.30)) { [weak self] in
             guard let self else { return }
+            self.applyZoomLimits()
             let sv = self.webView.scrollView
-            if saved.zoomScale > 0, sv.maximumZoomScale >= sv.minimumZoomScale {
-                let clampedZoom = min(max(saved.zoomScale, sv.minimumZoomScale), sv.maximumZoomScale)
+            let maxCap = min(max(sv.maximumZoomScale, 1.0), WebInkBridge.maxAllowedZoomScale)
+            if saved.zoomScale > 0, maxCap >= sv.minimumZoomScale {
+                let clampedZoom = min(max(saved.zoomScale, sv.minimumZoomScale), maxCap)
                 if abs(sv.zoomScale - clampedZoom) > 0.01 {
                     sv.setZoomScale(clampedZoom, animated: false)
                 }
@@ -643,17 +710,42 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         applyGestureRules()
+        applyZoomLimits()
         restoreSavedViewportIfNeeded()
         PresentationCenter.shared.requestFrameRefresh()
     }
 
     /// Automatically recovers if iPadOS terminates the WebKit WebContent process under 4GB RAM pressure,
-    /// preventing a blank white screen mid-lecture and restoring exact scroll/zoom and ink.
+    /// resetting `zoomScale` back to `1.0` so deep-zoom OOMs never enter a reload crash loop while still
+    /// preserving the teacher's vertical reading position and ink.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        recordCurrentViewport()
+        PresentationCenter.shared.cancelInFlightCapture()
+        viewportRecordWork?.cancel()
+        viewportRecordWork = nil
+        let sv = webView.scrollView
+        let safeOffsetY = sv.zoomScale > 1.01 ? (sv.contentOffset.y / sv.zoomScale) : sv.contentOffset.y
+        session.updateViewport(ViewportState(
+            offsetX: 0,
+            offsetY: max(0, safeOffsetY),
+            zoomScale: 1.0,
+            pageIndex: nil
+        ))
         session.saveNow()
         hasRestoredViewport = false
-        loadDocument()
+        let now = CFAbsoluteTimeGetCurrent()
+        if now - lastWebContentCrashAt < 10.0 {
+            webContentCrashCount += 1
+        } else {
+            webContentCrashCount = 1
+        }
+        lastWebContentCrashAt = now
+        if webContentCrashCount >= 2 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                self?.loadDocument()
+            }
+        } else {
+            loadDocument()
+        }
     }
 
     /// The document stays on its page: links to other pages open in Safari, in-page anchors
@@ -2859,12 +2951,24 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
 extension WebEditorViewController: PresentationContentSource {
     var presentationView: UIView { view }
     var prefersContinuousProjectionRefresh: Bool { true }
+    var shouldDeferProjectionCapture: Bool {
+        let sv = webView.scrollView
+        return sv.isZooming || sv.isZoomBouncing
+    }
+    var minimumProjectionCaptureInterval: TimeInterval {
+        let sv = webView.scrollView
+        return (sv.isDragging || sv.isDecelerating) ? 0.125 : 0.08
+    }
 
     func presentationViewportDidChange() {
         updatePresentationViewport(focusY: nil)
     }
 
     func capturePresentationFrame(completion: @escaping (UIImage?, CGSize) -> Void) {
+        guard !shouldDeferProjectionCapture else {
+            completion(nil, .zero)
+            return
+        }
         updatePresentationViewport(focusY: nil)
         let target = presentationViewport.captureRect
         let captureRect: CGRect

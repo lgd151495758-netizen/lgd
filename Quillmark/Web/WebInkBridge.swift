@@ -41,6 +41,10 @@ final class WebInkBridge: NSObject, WKScriptMessageHandler {
         return source
     }()
 
+    /// Safe upper bound for pinch-to-zoom on live HTML pages so heavy SVG/Canvas courseware
+    /// stays crisp without exploding WebKit tile/GPU memory on 4GB iPads.
+    static let maxAllowedZoomScale: CGFloat = 4.0
+
     /// The page always lays out at the iPad's width (requested by the user), whatever it declares.
     static let viewportSource = """
     (function () {
@@ -50,7 +54,7 @@ final class WebInkBridge: NSObject, WKScriptMessageHandler {
         meta.name = 'viewport';
         (document.head || document.documentElement).appendChild(meta);
       }
-      meta.setAttribute('content', 'width=device-width, initial-scale=1');
+      meta.setAttribute('content', 'width=device-width, initial-scale=1, maximum-scale=4');
     })();
     """
 
@@ -64,6 +68,7 @@ final class WebInkBridge: NSObject, WKScriptMessageHandler {
         webView = WKWebView(frame: frame, configuration: configuration)
         webView.overrideUserInterfaceStyle = .light
         webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.maximumZoomScale = Self.maxAllowedZoomScale
         super.init()
         controller.add(WeakScriptMessageHandler(self), name: "qm")
         controller.addUserScript(WKUserScript(source: Self.viewportSource, injectionTime: .atDocumentEnd, forMainFrameOnly: true))

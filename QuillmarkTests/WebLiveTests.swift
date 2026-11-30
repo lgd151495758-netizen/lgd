@@ -283,5 +283,75 @@ final class WebLiveTests: XCTestCase {
         let svgZoomAfterDouble = try await bridge.webView.callAsyncJavaScript("return window.__svgZooms || 0;", arguments: [:], in: nil, contentWorld: .page) as? Int
         XCTAssertEqual(svgZoomAfterFirst, 0, "single tap on zoomable diagram SVG must be blocked")
         XCTAssertEqual(svgZoomAfterDouble, 1, "double tap on zoomable diagram SVG must open lightbox")
+
+        // 6. Double-tap split across <svg> child and its enclosing .fig-box wrapper still opens cleanly.
+        try await run("""
+        window.__qm.setImageTapGuard(true);
+        var beforeSplit = window.__svgZooms || 0;
+        var rect2 = document.getElementById('diagramRect');
+        var box = document.querySelector('.fig-box');
+        rect2.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: 110, clientY: 300 }));
+        box.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: 118, clientY: 304 }));
+        window.__svgZoomDelta = (window.__svgZooms || 0) - beforeSplit;
+        """)
+        let splitDelta = try await bridge.webView.callAsyncJavaScript("return window.__svgZoomDelta || 0;", arguments: [:], in: nil, contentWorld: .page) as? Int
+        XCTAssertEqual(splitDelta, 1, "double-tap landing on SVG then wrapper padding must still open lightbox")
+    }
+
+    func testRuntimeAvoidsNonPassiveTouchstartAndCachesDetachedModalAnchors() async throws {
+        // Ensure qm-runtime never installs a non-passive window touchstart listener (which disables
+        // WebKit compositor async scroll/pinch).
+        XCTAssertFalse(WebInkBridge.runtimeSource.contains("addEventListener('touchstart'"),
+                       "qm-runtime.js must not attach a blocking touchstart listener on window")
+
+        let modalHTML = """
+        <!doctype html><html><head><meta charset="utf-8"><style>
+        body { margin: 0; }
+        #readout { height: 24px; }
+        #lbStage { width: 300px; height: 200px; }
+        </style></head><body>
+        <div id="readout">angle 0</div>
+        <div id="lbStage"><div id="modalCard" style="width:240px;height:140px;">Modal Diagram Target</div></div>
+        </body></html>
+        """
+        try await load(modalHTML)
+
+        let picked = await bridge.pickAnchor(at: CGPoint(x: 60, y: 60))
+        let pick = try XCTUnwrap(picked)
+        XCTAssertEqual(pick.anchor.selector, "#modalCard")
+
+        // Anchor 12 strokes to the same modal card, then close the modal (destroying #modalCard).
+        let modalStrokes = (0..<12).map { i in
+            stroke(at: CGPoint(x: 30 + CGFloat(i) * 4, y: 60), anchoredTo: pick)
+        }
+        bridge.sync(modalStrokes)
+        let initiallyVisible = await waitUntil { self.bridge.placements[modalStrokes[0].id]?.visible == true }
+        XCTAssertTrue(initiallyVisible)
+
+        let countBeforeClose = try XCTUnwrap(
+            try await bridge.webView.callAsyncJavaScript("return window.__qm.resolveCount();",
+                                                         arguments: [:], in: nil, contentWorld: .page) as? Int
+        )
+        XCTAssertEqual(countBeforeClose, 1, "12 strokes sharing one anchor should only call resolve() once")
+
+        // Destroy the modal content and spam 3D-style text readout updates + scroll events.
+        try await run("""
+        document.getElementById('lbStage').innerHTML = '';
+        var ro = document.getElementById('readout');
+        for (var i = 1; i <= 25; i++) {
+          ro.textContent = 'angle ' + i;
+          document.dispatchEvent(new Event('scroll'));
+        }
+        """)
+        let hiddenAfterClose = await waitUntil { self.bridge.placements[modalStrokes[0].id]?.visible == false }
+        XCTAssertTrue(hiddenAfterClose, "strokes anchored to closed modal must hide cleanly")
+
+        try await Task.sleep(nanoseconds: 220_000_000)
+        let countAfterChurn = try XCTUnwrap(
+            try await bridge.webView.callAsyncJavaScript("return window.__qm.resolveCount();",
+                                                         arguments: [:], in: nil, contentWorld: .page) as? Int
+        )
+        XCTAssertEqual(countAfterChurn, countBeforeClose,
+                       "pure text churn & scrolls must never re-scan DOM for detached modal strokes")
     }
 }
