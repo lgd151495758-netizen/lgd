@@ -328,10 +328,11 @@ final class WebLiveTests: XCTestCase {
         let initiallyVisible = await waitUntil { self.bridge.placements[modalStrokes[0].id]?.visible == true }
         XCTAssertTrue(initiallyVisible)
 
-        let countBeforeClose = try XCTUnwrap(
-            try await bridge.webView.callAsyncJavaScript("return window.__qm.resolveCount();",
-                                                         arguments: [:], in: nil, contentWorld: .page) as? Int
-        )
+        let rawCountBeforeClose = try await bridge.webView.callAsyncJavaScript(
+            "return window.__qm.resolveCount();",
+            arguments: [:], in: nil, contentWorld: .page
+        ) as? Int
+        let countBeforeClose = try XCTUnwrap(rawCountBeforeClose)
         XCTAssertEqual(countBeforeClose, 1, "12 strokes sharing one anchor should only call resolve() once")
 
         // Destroy the modal content and spam 3D-style text readout updates + scroll events.
@@ -347,10 +348,11 @@ final class WebLiveTests: XCTestCase {
         XCTAssertTrue(hiddenAfterClose, "strokes anchored to closed modal must hide cleanly")
 
         try await Task.sleep(nanoseconds: 220_000_000)
-        let countAfterChurn = try XCTUnwrap(
-            try await bridge.webView.callAsyncJavaScript("return window.__qm.resolveCount();",
-                                                         arguments: [:], in: nil, contentWorld: .page) as? Int
-        )
+        let rawCountAfterChurn = try await bridge.webView.callAsyncJavaScript(
+            "return window.__qm.resolveCount();",
+            arguments: [:], in: nil, contentWorld: .page
+        ) as? Int
+        let countAfterChurn = try XCTUnwrap(rawCountAfterChurn)
         XCTAssertEqual(countAfterChurn, countBeforeClose,
                        "pure text churn & scrolls must never re-scan DOM for detached modal strokes")
     }
