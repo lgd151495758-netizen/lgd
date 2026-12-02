@@ -153,6 +153,9 @@ struct LiveOverlayState {
     var laserColor: CGColor?
     var laserOpacity: Float = 1
     var geometryAid: ProjectedGeometryAid = .none
+    /// Frozen prefix of the live stroke (same color/opacity as `strokePath`, which then only holds the
+    /// tail). Changes rarely, so the external display re-transforms it only when it changes.
+    var strokeFrozenPath: CGPath? = nil
 
     static let empty = LiveOverlayState()
 }
@@ -927,6 +930,7 @@ final class PresentationViewController: UIViewController {
     private var pendingFillLayers: [CAShapeLayer] = []
     private var pendingLayers: [CAShapeLayer] = []
     private let liveFillLayer = CAShapeLayer()
+    private let liveFrozenStrokeLayer = CAShapeLayer()
     private let liveStrokeLayer = CAShapeLayer()
     private let eraserCursorLayer = CAShapeLayer()
     private let laserGlowLayer = CAShapeLayer()
@@ -935,6 +939,9 @@ final class PresentationViewController: UIViewController {
     private var sourceSize: CGSize = .zero
     private var lastBoundsSize: CGSize = .zero
     private var lastOverlay: LiveOverlayState = .empty
+    /// Per shape layer: the source path + transform its current (transformed) `path` was produced from, so
+    /// unchanged paths (frozen live-stroke prefix, pending strokes) are not re-copied on every pencil event.
+    private var transformedPathSources: [ObjectIdentifier: (source: CGPath, transform: CGAffineTransform)] = [:]
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -959,6 +966,7 @@ final class PresentationViewController: UIViewController {
         liveFillLayer.fillRule = .nonZero
         liveFillLayer.opacity = 0.18
         liveStrokeLayer.fillRule = .nonZero
+        liveFrozenStrokeLayer.fillRule = .nonZero
         eraserCursorLayer.fillColor = UIColor.systemGray.withAlphaComponent(0.18).cgColor
         eraserCursorLayer.strokeColor = UIColor.systemGray.cgColor
         eraserCursorLayer.lineWidth = 1.5
@@ -973,6 +981,7 @@ final class PresentationViewController: UIViewController {
         overlayContainer.addSublayer(pendingFillContainer)
         overlayContainer.addSublayer(pendingContainer)
         overlayContainer.addSublayer(liveFillLayer)
+        overlayContainer.addSublayer(liveFrozenStrokeLayer)
         overlayContainer.addSublayer(liveStrokeLayer)
         overlayContainer.addSublayer(eraserCursorLayer)
         overlayContainer.addSublayer(laserGlowLayer)
@@ -1062,6 +1071,7 @@ final class PresentationViewController: UIViewController {
         for layer in pendingFillLayers { layer.frame = pendingFillContainer.bounds }
         for layer in pendingLayers { layer.frame = pendingContainer.bounds }
         liveFillLayer.frame = overlayContainer.bounds
+        liveFrozenStrokeLayer.frame = overlayContainer.bounds
         liveStrokeLayer.frame = overlayContainer.bounds
         eraserCursorLayer.frame = overlayContainer.bounds
         laserGlowLayer.frame = overlayContainer.bounds
@@ -1076,7 +1086,9 @@ final class PresentationViewController: UIViewController {
         let refSize = lastOverlay.sourceSize.width > 0 ? lastOverlay.sourceSize : sourceSize
         guard refSize.width > 0, overlayContainer.bounds.width > 0 else {
             liveFillLayer.path = nil
+            liveFrozenStrokeLayer.path = nil
             liveStrokeLayer.path = nil
+            transformedPathSources.removeAll()
             eraserCursorLayer.path = nil
             laserGlowLayer.path = nil
             laserGlowLayer.shadowPath = nil
@@ -1121,6 +1133,13 @@ final class PresentationViewController: UIViewController {
 
         applyShape(layer: liveFillLayer, path: lastOverlay.fillPath, color: lastOverlay.fillColor,
                    opacity: 0.18, isHighlighter: false, transform: &transform)
+        // Frozen prefix + tail of the live stroke. Both pieces are opaque-only (translucent strokes are never
+        // split), so drawing them as two layers with the same color/opacity matches the iPad live layer.
+        applyShape(layer: liveFrozenStrokeLayer,
+                   path: lastOverlay.strokePath == nil ? nil : lastOverlay.strokeFrozenPath,
+                   color: lastOverlay.strokeColor,
+                   opacity: lastOverlay.strokeOpacity, isHighlighter: lastOverlay.isHighlighter,
+                   transform: &transform)
         applyShape(layer: liveStrokeLayer, path: lastOverlay.strokePath, color: lastOverlay.strokeColor,
                    opacity: lastOverlay.strokeOpacity, isHighlighter: lastOverlay.isHighlighter,
                    transform: &transform)
@@ -1159,14 +1178,23 @@ final class PresentationViewController: UIViewController {
 
     private func applyShape(layer: CAShapeLayer, path: CGPath?, color: CGColor?, opacity: Float,
                             isHighlighter: Bool, transform: inout CGAffineTransform) {
+        let key = ObjectIdentifier(layer)
         guard let path else {
             layer.path = nil
+            transformedPathSources[key] = nil
             return
         }
         layer.fillColor = color
         layer.opacity = opacity
         layer.compositingFilter = isHighlighter ? "multiplyBlendMode" : nil
+        // Paths handed to the overlay are immutable snapshots, so identity + transform equality means the
+        // already transformed copy on the layer is still exact.
+        if let cached = transformedPathSources[key], cached.source === path, cached.transform == transform,
+           layer.path != nil {
+            return
+        }
         layer.path = path.copy(using: &transform)
+        transformedPathSources[key] = (source: path, transform: transform)
     }
 }
 
@@ -1177,18 +1205,42 @@ private final class ProjectedGeometryOverlayView: UIView {
     private var scale: CGFloat = 1
     private var captureOriginY: CGFloat = 0
     private var sourceSize: CGSize = .zero
+    private var lastUpdateBoundsSize: CGSize = .zero
 
     func update(aid: ProjectedGeometryAid, scale: CGFloat, captureOriginY: CGFloat, sourceSize: CGSize) {
+        // `applyOverlay` runs on every ink event; only redraw the (expensive) compass/protractor when its
+        // projected state or geometry actually changed.
+        let unchanged = Self.isSameAid(aid, self.aid)
+            && scale == self.scale
+            && captureOriginY == self.captureOriginY
+            && sourceSize == self.sourceSize
+            && bounds.size == lastUpdateBoundsSize
         self.aid = aid
         self.scale = scale
         self.captureOriginY = captureOriginY
         self.sourceSize = sourceSize
+        lastUpdateBoundsSize = bounds.size
         switch aid {
         case .none:
             if !isHidden { isHidden = true }
         case .compass, .protractor:
             if isHidden { isHidden = false }
-            setNeedsDisplay()
+            if !unchanged {
+                setNeedsDisplay()
+            }
+        }
+    }
+
+    private static func isSameAid(_ a: ProjectedGeometryAid, _ b: ProjectedGeometryAid) -> Bool {
+        switch (a, b) {
+        case (.none, .none):
+            return true
+        case let (.compass(c1, s1, k1), .compass(c2, s2, k2)):
+            return c1 == c2 && s1 == s2 && CFEqual(k1, k2)
+        case let (.protractor(p1), .protractor(p2)):
+            return p1 == p2
+        default:
+            return false
         }
     }
 

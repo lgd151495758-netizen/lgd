@@ -122,6 +122,14 @@ final class EditorViewController: UIViewController, DocumentTabViewController, P
     private var liveStartTime: TimeInterval = 0
     private var pendingEstimates: [NSNumber: Int] = [:]
     private var lastCommitted: (id: UUID, page: Int, points: [InkPoint])?
+    /// Late Apple Pencil force estimates accumulated into `lastCommitted` and committed with ONE
+    /// `refineStroke` (when no estimates remain pending, or after a short safety debounce).
+    private var refineIsDirty = false
+    private var refineFlushWork: DispatchWorkItem?
+    /// Incremental live stroke rendering (frozen prefix sublayer + per-event tail outline).
+    private let liveRenderer = LiveStrokeRenderer()
+    private let scratchFrozenTranslation = TranslatedPathCache()
+    private let floatingCardCache = ProjectedFloatingCardCache()
 
     // Draw-and-hold shape snapping
     private var holdTimer: DispatchWorkItem?
@@ -590,6 +598,7 @@ final class EditorViewController: UIViewController, DocumentTabViewController, P
                 navigatePDFToPage(pendingPage)
             }
         } else {
+            flushPendingRefine()
             inkRecognizer.cancelIfActive()
             stopLaserLoop()
             laserEngine.cancel()
@@ -611,10 +620,12 @@ final class EditorViewController: UIViewController, DocumentTabViewController, P
     }
 
     func saveStateNow() {
+        flushPendingRefine()
         viewportRecordWork?.cancel()
         viewportRecordWork = nil
         recordCurrentViewport()
-        session.saveNow()
+        // Enqueued on the serial IO queue (falls back to a synchronous save when the app is not active).
+        session.saveNowInBackground()
     }
 
     private func recordCurrentViewport() {
@@ -1093,14 +1104,43 @@ final class EditorViewController: UIViewController, DocumentTabViewController, P
         if !touch.estimatedPropertiesExpectingUpdates.contains(.force) {
             pendingEstimates[updateIndex] = nil
         }
-        if var committed = lastCommitted {
-            guard pointIndex < committed.points.count else { return }
-            committed.points[pointIndex].force = force
-            lastCommitted = committed
-            session.refineStroke(id: committed.id, page: committed.page, points: committed.points)
+        if let committedCount = lastCommitted?.points.count {
+            guard pointIndex < committedCount else { return }
+            // Mutate in place (no extra full-array copy) and coalesce into one refine per stroke.
+            lastCommitted?.points[pointIndex].force = force
+            refineIsDirty = true
+            if pendingEstimates.isEmpty {
+                flushPendingRefine()
+            } else {
+                scheduleRefineFlush()
+            }
         } else if pointIndex < livePoints.count {
             livePoints[pointIndex].force = force
+            liveRenderer.invalidate(fromPointIndex: pointIndex)
         }
+    }
+
+    /// Safety net: commits accumulated force refinements shortly after the first one even if some
+    /// estimates never arrive. Does not reschedule while a flush is already pending.
+    private func scheduleRefineFlush() {
+        guard refineFlushWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.refineFlushWork = nil
+            self?.flushPendingRefine()
+        }
+        refineFlushWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: work)
+    }
+
+    /// Applies pending force refinements of `lastCommitted` with a single `refineStroke`.
+    /// Must run before `lastCommitted` is replaced/cleared and before saving or deactivating.
+    private func flushPendingRefine() {
+        refineFlushWork?.cancel()
+        refineFlushWork = nil
+        guard refineIsDirty else { return }
+        refineIsDirty = false
+        guard let committed = lastCommitted else { return }
+        session.refineStroke(id: committed.id, page: committed.page, points: committed.points)
     }
 
     // MARK: Virtual Compass, Standard Shapes & Selected Shape Editing
@@ -2317,10 +2357,12 @@ final class EditorViewController: UIViewController, DocumentTabViewController, P
         holdTimer = nil
         snappedBaseShape = nil
         snappedCurrentShape = nil
+        flushPendingRefine()
         livePoints.removeAll(keepingCapacity: true)
         pendingEstimates.removeAll()
         lastCommitted = nil
         liveStartTime = touch.timestamp
+        liveRenderer.reset()
 
         configureLiveLayerForCurrentTool()
 
@@ -2480,6 +2522,7 @@ final class EditorViewController: UIViewController, DocumentTabViewController, P
 
     private func commitSnappedShape(_ shape: RecognizedShape) {
         let stroke = makeGeometricStroke(shape.primitive)
+        flushPendingRefine()
         livePoints.removeAll(keepingCapacity: true)
         pendingEstimates.removeAll()
         lastCommitted = nil
@@ -2488,12 +2531,14 @@ final class EditorViewController: UIViewController, DocumentTabViewController, P
     }
 
     private func append(_ touches: [UITouch]) {
+        // One page transform per event (it cannot change between the coalesced touches of one event).
+        let viewToPage = pageToViewTransform(for: activeDrawPageIndex).inverted()
         for touch in touches {
             if let updateIndex = touch.estimationUpdateIndex,
                touch.estimatedPropertiesExpectingUpdates.contains(.force) {
                 pendingEstimates[updateIndex] = livePoints.count
             }
-            livePoints.append(inkPoint(from: touch))
+            livePoints.append(inkPoint(from: touch, viewToPage: viewToPage))
         }
     }
 
@@ -2501,8 +2546,9 @@ final class EditorViewController: UIViewController, DocumentTabViewController, P
         PenModel.normalizedForce(raw: touch.force, maximum: touch.maximumPossibleForce, isStylus: touch.type == .pencil)
     }
 
-    private func inkPoint(from touch: UITouch) -> InkPoint {
-        let p = pagePoint(touch, pageIndex: activeDrawPageIndex)
+    /// `viewToPage` must be `pageToViewTransform(for: activeDrawPageIndex).inverted()` (same math as `pagePoint`).
+    private func inkPoint(from touch: UITouch, viewToPage: CGAffineTransform) -> InkPoint {
+        let p = touch.preciseLocation(in: view).applying(viewToPage)
         let isStylus = touch.type == .pencil
         return InkPoint(x: Float(p.x), y: Float(p.y), force: forceValue(touch),
                         azimuth: isStylus ? Float(touch.azimuthAngle(in: view)) : 0,
@@ -2524,12 +2570,25 @@ final class EditorViewController: UIViewController, DocumentTabViewController, P
 
     private func updateLiveStroke(predicted: [UITouch]) {
         guard !livePoints.isEmpty else { return }
-        let stroke = makeStroke(points: livePoints + predicted.map { inkPoint(from: $0) })
         let transform = pageToViewTransform(for: activeDrawPageIndex)
+        let viewToPage = transform.inverted()
+        let predictedPoints = predicted.map { inkPoint(from: $0, viewToPage: viewToPage) }
+        // Incremental path: only the tail is re-outlined; the stable prefix lives in a frozen sublayer.
+        if let tail = liveRenderer.render(points: livePoints, predicted: predictedPoints,
+                                          template: makeStroke(points: []), transform: transform,
+                                          liveLayer: liveLayer) {
+            setLivePath(tail, keepFrozenPrefix: true)
+            return
+        }
+        let stroke = makeStroke(points: livePoints + predictedPoints)
         setLivePath(stroke.outlinePath(transform: transform, finished: false))
     }
 
-    private func setLivePath(_ path: CGPath?, fillPath: CGPath? = nil, fillColor: CGColor? = nil) {
+    private func setLivePath(_ path: CGPath?, fillPath: CGPath? = nil, fillColor: CGColor? = nil,
+                             keepFrozenPrefix: Bool = false) {
+        if !keepFrozenPrefix {
+            liveRenderer.reset()
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         liveLayer.path = path
@@ -2542,6 +2601,7 @@ final class EditorViewController: UIViewController, DocumentTabViewController, P
     private func commitLiveStroke() {
         defer { setLivePath(nil) }
         guard !livePoints.isEmpty else { return }
+        flushPendingRefine()
         let stroke = makeStroke(points: livePoints)
         let pageIdx = activeDrawPageIndex
         if stroke.points.count == livePoints.count {
@@ -2719,7 +2779,12 @@ final class EditorViewController: UIViewController, DocumentTabViewController, P
                 let offset: CGPoint = (session.scratchpadSplitMode == .full)
                     ? .zero
                     : stickyCanvasFrameInView().origin
-                let shifted = scratch.translated(by: offset)
+                // The long frozen live-stroke prefix rarely changes: translate it through a cache instead of
+                // copying it on every pencil event.
+                var scratchLive = scratch
+                let scratchFrozen = scratchLive.frozenStrokePath
+                scratchLive.frozenStrokePath = nil
+                let shifted = scratchLive.translated(by: offset)
                 let state = LiveOverlayState(
                     sourceSize: captureRect.size,
                     captureOriginY: captureRect.minY,
@@ -2735,7 +2800,8 @@ final class EditorViewController: UIViewController, DocumentTabViewController, P
                     laserCorePath: shifted.laserCorePath,
                     laserColor: shifted.laserColor,
                     laserOpacity: shifted.laserOpacity,
-                    geometryAid: shifted.geometryAid
+                    geometryAid: shifted.geometryAid,
+                    strokeFrozenPath: scratchFrozenTranslation.translated(scratchFrozen, by: offset)
                 )
                 PresentationCenter.shared.updateLiveOverlay(state)
                 return
@@ -2788,7 +2854,8 @@ final class EditorViewController: UIViewController, DocumentTabViewController, P
             laserCorePath: laserFrame.corePath,
             laserColor: laserFrame.glowColor,
             laserOpacity: laserFrame.opacity,
-            geometryAid: projectedAid
+            geometryAid: projectedAid,
+            strokeFrozenPath: liveLayer.path == nil ? nil : liveRenderer.displayedFrozenPath
         )
         PresentationCenter.shared.updateLiveOverlay(state)
     }
@@ -2947,22 +3014,8 @@ extension EditorViewController: PresentationContentSource {
                 pdfView.drawHierarchy(in: pdfBounds, afterScreenUpdates: false)
                 ctx.restoreGState()
 
-                let rounded = UIBezierPath(roundedRect: cardRect, cornerRadius: 10)
-                ctx.saveGState()
-                ctx.setShadow(offset: CGSize(width: 0, height: 4), blur: 12,
-                              color: UIColor.black.withAlphaComponent(0.18).cgColor)
-                UIColor.white.setFill()
-                rounded.fill()
-                ctx.restoreGState()
-
-                ctx.saveGState()
-                rounded.addClip()
-                stickyImage.draw(in: cardRect)
-                ctx.restoreGState()
-
-                UIColor(red: 0.78, green: 0.70, blue: 0.52, alpha: 0.75).setStroke()
-                rounded.lineWidth = 1.0
-                rounded.stroke()
+                // Pre-rendered shadowed card (no per-frame software blur), same look at the same scale.
+                floatingCardCache.draw(content: stickyImage, in: cardRect, scale: fullScale)
             }
             completion(image, pdfCapture.size)
             return

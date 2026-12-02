@@ -209,6 +209,9 @@ final class LibraryStore: ObservableObject {
     }
 
     func reload() {
+        // Drain queued background annotation/meta writes first so freshly re-read `meta.json` files
+        // (and the folder-ID repair write below) can never race an older in-flight write.
+        ioQueue.sync {}
         var warnings: [String] = []
 
         if let backupData = try? Data(contentsOf: backupStateURL),
@@ -319,8 +322,10 @@ final class LibraryStore: ObservableObject {
         meta.title = trimmed
         meta.modifiedAt = Date()
         try writeMeta(meta)
-        documents[idx] = meta
-        documents.sort { $0.modifiedAt > $1.modifiedAt }
+        var updated = documents
+        updated[idx] = meta
+        updated.sort { $0.modifiedAt > $1.modifiedAt }
+        documents = updated
     }
 
     func togglePin(_ id: UUID) throws {
@@ -422,7 +427,12 @@ final class LibraryStore: ObservableObject {
     }
 
     func delete(_ id: UUID) {
-        try? fileManager.removeItem(at: folder(for: id))
+        let docFolder = folder(for: id)
+        // Remove on the serial IO queue so it is ordered after any in-flight background save of this
+        // document (later queued writes skip because the folder no longer exists).
+        ioQueue.sync {
+            try? FileManager.default.removeItem(at: docFolder)
+        }
         reload()
     }
 
@@ -509,19 +519,22 @@ final class LibraryStore: ObservableObject {
                 let q = Self.quarantineFileIfNeeded(at: url, prefix: "annotations")
                 return .corrupted(message: "无法读取批注文件", quarantinedURL: q)
             }
-            if let probe = try? Self.makeDecoder().decode(AnnotationsVersionProbe.self, from: data),
-               let v = probe.version, v > DocumentAnnotations.currentVersion {
-                let q = Self.quarantineFileIfNeeded(at: url, prefix: "annotations-v\(v)")
-                return .unsupportedVersion(version: v, quarantinedURL: q)
-            }
+            let decoder = Self.makeDecoder()
+            // Single full parse on the happy path; the lightweight version probe only runs when the
+            // full decode fails, to classify a newer schema (unsupportedVersion) vs. a corrupt file.
             do {
-                let value = try Self.makeDecoder().decode(DocumentAnnotations.self, from: data)
+                let value = try decoder.decode(DocumentAnnotations.self, from: data)
                 if value.version > DocumentAnnotations.currentVersion {
                     let q = Self.quarantineFileIfNeeded(at: url, prefix: "annotations-v\(value.version)")
                     return .unsupportedVersion(version: value.version, quarantinedURL: q)
                 }
                 return .loaded(value)
             } catch {
+                if let probe = try? decoder.decode(AnnotationsVersionProbe.self, from: data),
+                   let v = probe.version, v > DocumentAnnotations.currentVersion {
+                    let q = Self.quarantineFileIfNeeded(at: url, prefix: "annotations-v\(v)")
+                    return .unsupportedVersion(version: v, quarantinedURL: q)
+                }
                 let q = Self.quarantineFileIfNeeded(at: url, prefix: "annotations")
                 return .corrupted(message: error.localizedDescription, quarantinedURL: q)
             }
@@ -538,10 +551,10 @@ final class LibraryStore: ObservableObject {
     }
 
     func saveAnnotations(_ annotations: DocumentAnnotations, for id: UUID, markModified: Bool = true) throws {
-        var toSave = annotations.sanitizedForEncoding()
-        toSave.syncActiveLayerFromTopLevel()
         let url = annotationsURL(for: id)
         try ioQueue.sync {
+            var toSave = annotations.sanitizedForEncoding()
+            toSave.syncActiveLayerFromTopLevel()
             try Self.makeEncoder().encode(toSave).write(to: url, options: .atomic)
         }
         if markModified {
@@ -555,8 +568,9 @@ final class LibraryStore: ObservableObject {
                               for id: UUID,
                               markModified: Bool = true,
                               completion: ((Error?) -> Void)? = nil) {
-        var snapshot = annotations.sanitizedForEncoding()
-        snapshot.syncActiveLayerFromTopLevel()
+        // `DocumentAnnotations` is a value type: capture the unsanitized value (O(1) CoW share) and do the
+        // full-document NaN scrub + layer sync on the serial IO queue instead of the main thread.
+        let unsanitized = annotations
         let docFolder = folder(for: id)
         let url = annotationsURL(for: id)
         ioQueue.async { [weak self] in
@@ -565,6 +579,8 @@ final class LibraryStore: ObservableObject {
                     DispatchQueue.main.async { completion?(nil) }
                     return
                 }
+                var snapshot = unsanitized.sanitizedForEncoding()
+                snapshot.syncActiveLayerFromTopLevel()
                 let data = try Self.makeEncoder().encode(snapshot)
                 try data.write(to: url, options: .atomic)
                 DispatchQueue.main.async {
@@ -611,17 +627,36 @@ final class LibraryStore: ObservableObject {
         ioQueue.sync {}
     }
 
+    /// Bumps `modifiedAt` in memory with a single `@Published` assignment, and persists `meta.json`
+    /// asynchronously on the serial IO queue (ordered with every other annotation/meta write).
     private func touchModifiedDate(for id: UUID) {
         guard let index = documents.firstIndex(where: { $0.id == id }) else { return }
-        var meta = documents[index]
-        meta.modifiedAt = Date()
-        try? writeMeta(meta)
-        documents[index] = meta
-        documents.sort { $0.modifiedAt > $1.modifiedAt }
+        var updated = documents
+        updated[index].modifiedAt = Date()
+        let meta = updated[index]
+        let alreadyFirst = (index == 0) || (updated[index - 1].modifiedAt >= meta.modifiedAt)
+        if !alreadyFirst {
+            updated.sort { $0.modifiedAt > $1.modifiedAt }
+        }
+        documents = updated
+
+        let docFolder = folder(for: id)
+        let url = metaURL(for: id)
+        ioQueue.async {
+            guard FileManager.default.fileExists(atPath: docFolder.path) else { return }
+            if let data = try? Self.makeEncoder().encode(meta) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
     }
 
+    /// Synchronous meta write routed through the serial IO queue so it is ordered after (and can never be
+    /// overwritten by) any previously queued asynchronous `touchModifiedDate` meta write.
     private func writeMeta(_ meta: DocumentMeta) throws {
-        try Self.encoder.encode(meta).write(to: metaURL(for: meta.id), options: .atomic)
+        let url = metaURL(for: meta.id)
+        try ioQueue.sync {
+            try Self.makeEncoder().encode(meta).write(to: url, options: .atomic)
+        }
     }
 
     private func writeFolders() throws {

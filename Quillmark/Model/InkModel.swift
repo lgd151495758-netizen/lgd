@@ -721,22 +721,25 @@ struct DocumentAnnotations: Codable, Equatable {
         return pages[String(index)] ?? PageAnnotations()
     }
 
+    /// Mutates a page in place (no copy-out/write-back), so a uniquely referenced strokes array is
+    /// never duplicated by copy-on-write on every committed stroke.
     mutating func updatePage(_ index: Int, _ body: (inout PageAnnotations) -> Void) {
         if index < 0 {
             let sIdx = -index - 1
-            var list = scratchpadPages ?? [PageAnnotations()]
-            while list.count <= sIdx {
-                list.append(PageAnnotations())
+            if scratchpadPages == nil {
+                scratchpadPages = [PageAnnotations()]
             }
-            var target = list[sIdx]
-            body(&target)
-            list[sIdx] = target
-            scratchpadPages = list
+            while scratchpadPages!.count <= sIdx {
+                scratchpadPages!.append(PageAnnotations())
+            }
+            body(&scratchpadPages![sIdx])
             return
         }
-        var page = page(index)
-        body(&page)
-        pages[String(index)] = page.strokes.isEmpty ? nil : page
+        let key = String(index)
+        body(&pages[key, default: PageAnnotations()])
+        if pages[key]?.strokes.isEmpty == true {
+            pages[key] = nil
+        }
     }
 
     @discardableResult

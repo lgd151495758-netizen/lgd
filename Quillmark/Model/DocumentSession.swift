@@ -318,7 +318,7 @@ final class DocumentSession: ObservableObject {
         refreshPublishedLayers()
         hasUnsavedChanges = true
         hasPendingContentEdit = true
-        saveNow()
+        saveNowInBackground()
     }
 
     func deleteLayer(id: UUID) {
@@ -342,7 +342,7 @@ final class DocumentSession: ObservableObject {
         if contentEdited {
             hasPendingContentEdit = true
         }
-        saveNow()
+        saveNowInBackground()
     }
 
     private func refreshPublishedLayers() {
@@ -411,7 +411,9 @@ final class DocumentSession: ObservableObject {
         activeDocumentPageIndex = insertIndex
         hasUnsavedChanges = true
         hasPendingContentEdit = true
-        saveNow()
+        // The PDF itself was written synchronously above; the shifted annotations are enqueued on the
+        // serial IO queue right away (ordered after the PDF write, before any later save).
+        saveNowInBackground()
         pdfDocumentDidReload?(insertIndex)
         return insertIndex
     }
@@ -656,6 +658,26 @@ final class DocumentSession: ObservableObject {
         }
     }
 
+    /// Interactive flush (layer ops, closing a tab, returning to the Library, export): cancels any pending
+    /// debounced/retry save and immediately enqueues the current snapshot on the library's serial IO
+    /// queue, so encoding + atomic write never block the main thread. Ordering is preserved because every
+    /// write for a document goes through that serial queue (later saves and `loadAnnotationsResult`/
+    /// `flushPendingWrites` always run after this one). Read-only protection and `markModified`
+    /// semantics are identical to `saveNow()`. When the app is not active (about to suspend), falls back
+    /// to the synchronous `saveNow()` for durability.
+    func saveNowInBackground() {
+        saveWork?.cancel()
+        saveWork = nil
+        retrySaveWork?.cancel()
+        retrySaveWork = nil
+        guard !isWriteProtected else { return }
+        if UIApplication.shared.applicationState != .active {
+            saveNow()
+            return
+        }
+        saveInBackground()
+    }
+
     /// Background autosave triggered after the 1-second debounce so 120Hz handwriting never stutters.
     private func saveInBackground() {
         saveWork = nil
@@ -665,9 +687,20 @@ final class DocumentSession: ObservableObject {
         let markModified = hasPendingContentEdit
         annotations.syncActiveLayerFromTopLevel()
         let snapshot = annotations
+        let documentTitle = meta.title
         library.saveAnnotationsAsync(snapshot, for: meta.id, markModified: markModified) { [weak self] error in
-            guard let self else { return }
+            guard let self else {
+                if let error {
+                    NSLog("Quillmark: background save failed after session closed (\(documentTitle)): \(error)")
+                }
+                return
+            }
             if let error {
+                // A later save already succeeded (newer generation, nothing pending): this stale failure
+                // is superseded, so don't surface an error banner or schedule a redundant retry.
+                if self.saveGeneration != targetGeneration && !self.hasUnsavedChanges {
+                    return
+                }
                 NSLog("Quillmark: background save failed: \(error)")
                 self.saveErrorMessage = "自动保存失败（\(error.localizedDescription)），将自动重试，请检查存储空间。"
                 self.scheduleSaveRetry()

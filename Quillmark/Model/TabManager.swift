@@ -126,7 +126,10 @@ final class TabManager: ObservableObject {
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
         let closing = tabs[index]
         onFlushTabState?(id)
-        closing.session.saveNow()
+        // Snapshot is enqueued on the serial IO queue immediately (it does not depend on the session
+        // staying alive), so closing never blocks the main thread on encode + write; reopening the
+        // document reads through the same queue and therefore always sees this write.
+        closing.session.saveNowInBackground()
 
         let wasActive = (activeTabID == id)
         tabs.remove(at: index)
@@ -146,7 +149,7 @@ final class TabManager: ObservableObject {
 
     /// Returns to the Library while keeping all open tabs warm in memory.
     func showLibrary() {
-        saveAllTabs()
+        saveAllTabsInBackground()
         isWorkspaceVisible = false
     }
 
@@ -186,6 +189,15 @@ final class TabManager: ObservableObject {
         for tab in tabs {
             onFlushTabState?(tab.id)
             tab.session.saveNow()
+        }
+    }
+
+    /// Non-blocking variant of `saveAllTabs()` for interactive navigation: every tab's snapshot is
+    /// enqueued on the library's serial IO queue (backup/duplicate/export readers drain that queue first).
+    func saveAllTabsInBackground() {
+        for tab in tabs {
+            onFlushTabState?(tab.id)
+            tab.session.saveNowInBackground()
         }
     }
 

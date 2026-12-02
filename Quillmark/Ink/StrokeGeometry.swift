@@ -39,45 +39,21 @@ enum StrokeProcessor {
     static func samples(for points: [InkPoint], pen: PenKind, width: Float, smoothing: Float, finished: Bool,
                         highlighter: Bool = false) -> [StrokeSample] {
         guard let first = points.first else { return [] }
-        let follow = CGFloat(1 - max(0, min(0.95, smoothing)) * 0.85)
-        let base = CGFloat(width) / 2
-
-        func targetRadius(_ p: InkPoint, speed: Float) -> CGFloat {
-            // A highlighter has a felt chisel: constant width, no pressure or speed response.
-            if highlighter { return max(minimumRadius, base) }
-            return max(minimumRadius, base * CGFloat(PenModel.widthFactor(pen: pen, force: p.force, speed: speed)))
-        }
-
-        var result = [StrokeSample(point: first.location, radius: targetRadius(first, speed: 0))]
+        let filter = StrokeSampleFilter(pen: pen, width: width, smoothing: smoothing, highlighter: highlighter)
+        let start = filter.start(first)
+        var state = start.state
+        var result = [start.sample]
         result.reserveCapacity(points.count + 1)
-        var smoothed = first.location
-        var radius = result[0].radius
-        var previousRaw = first
-        var speed: Float = 0
 
         for raw in points.dropFirst() {
-            let dt = max(0.001, raw.t - previousRaw.t)
-            let distance = Float(hypot(CGFloat(raw.x - previousRaw.x), CGFloat(raw.y - previousRaw.y)))
-            speed = speed * 0.6 + (distance / dt) * 0.4
-            previousRaw = raw
-
-            let target = raw.location
-            let next = CGPoint(x: smoothed.x + (target.x - smoothed.x) * follow,
-                               y: smoothed.y + (target.y - smoothed.y) * follow)
-            radius += (targetRadius(raw, speed: speed) - radius) * 0.35
-            guard hypot(next.x - smoothed.x, next.y - smoothed.y) >= minimumSpacing else { continue }
-            smoothed = next
-            result.append(StrokeSample(point: smoothed, radius: radius))
+            if let sample = filter.step(raw, state: &state) {
+                result.append(sample)
+            }
         }
 
         // Pull the tail to the real pen position so the stroke never lags behind the nib.
         if points.count > 1, let last = points.last {
-            let end = last.location
-            if hypot(end.x - smoothed.x, end.y - smoothed.y) >= minimumSpacing {
-                result.append(StrokeSample(point: end, radius: radius))
-            } else if result.count > 1 {
-                result[result.count - 1].point = end
-            }
+            StrokeSampleFilter.pullTail(&result, to: last.location, state: state, precedingCount: 0)
         }
 
         if !highlighter {
@@ -145,7 +121,7 @@ enum StrokeProcessor {
         return result
     }
 
-    private static func applyTaper(_ samples: inout [StrokeSample], pen: PenKind, finished: Bool) {
+    static func applyTaper(_ samples: inout [StrokeSample], pen: PenKind, finished: Bool) {
         guard pen != .ballpoint, samples.count >= 4 else { return }
         let start: [CGFloat] = [0.45, 0.7, 0.88]
         for (i, f) in start.enumerated() where i < samples.count {
@@ -158,6 +134,72 @@ enum StrokeProcessor {
             if j >= start.count {
                 samples[j].radius = max(minimumRadius, samples[j].radius * f)
             }
+        }
+    }
+}
+
+/// The causal smoothing filter behind `StrokeProcessor.samples`, exposed so the live stroke renderer can
+/// resume it incrementally. Feeding a new input point only ever appends samples: earlier samples never
+/// change (only the final tail pull and the taper post-process the end/start of the array).
+struct StrokeSampleFilter {
+    /// Mutable filter state carried from one input point to the next.
+    struct State {
+        var smoothed: CGPoint
+        var radius: CGFloat
+        var previousRaw: InkPoint
+        var speed: Float
+    }
+
+    let pen: PenKind
+    let highlighter: Bool
+    let follow: CGFloat
+    let base: CGFloat
+
+    init(pen: PenKind, width: Float, smoothing: Float, highlighter: Bool) {
+        self.pen = pen
+        self.highlighter = highlighter
+        follow = CGFloat(1 - max(0, min(0.95, smoothing)) * 0.85)
+        base = CGFloat(width) / 2
+    }
+
+    func targetRadius(_ p: InkPoint, speed: Float) -> CGFloat {
+        // A highlighter has a felt chisel: constant width, no pressure or speed response.
+        if highlighter { return max(StrokeProcessor.minimumRadius, base) }
+        return max(StrokeProcessor.minimumRadius,
+                   base * CGFloat(PenModel.widthFactor(pen: pen, force: p.force, speed: speed)))
+    }
+
+    /// First sample of a stroke and the filter state after it.
+    func start(_ first: InkPoint) -> (sample: StrokeSample, state: State) {
+        let sample = StrokeSample(point: first.location, radius: targetRadius(first, speed: 0))
+        return (sample, State(smoothed: first.location, radius: sample.radius, previousRaw: first, speed: 0))
+    }
+
+    /// Feeds one raw input point; returns the new centerline sample, if one was emitted.
+    func step(_ raw: InkPoint, state: inout State) -> StrokeSample? {
+        let dt = max(0.001, raw.t - state.previousRaw.t)
+        let distance = Float(hypot(CGFloat(raw.x - state.previousRaw.x), CGFloat(raw.y - state.previousRaw.y)))
+        state.speed = state.speed * 0.6 + (distance / dt) * 0.4
+        state.previousRaw = raw
+
+        let target = raw.location
+        let smoothed = state.smoothed
+        let next = CGPoint(x: smoothed.x + (target.x - smoothed.x) * follow,
+                           y: smoothed.y + (target.y - smoothed.y) * follow)
+        state.radius += (targetRadius(raw, speed: state.speed) - state.radius) * 0.35
+        guard hypot(next.x - smoothed.x, next.y - smoothed.y) >= StrokeProcessor.minimumSpacing else { return nil }
+        state.smoothed = next
+        return StrokeSample(point: next, radius: state.radius)
+    }
+
+    /// Pulls the tail to the real pen position so the stroke never lags behind the nib.
+    /// `samples` may be a suffix of the full sample array; `precedingCount` is the number of full-array
+    /// samples before it. `samples` must be non-empty.
+    static func pullTail(_ samples: inout [StrokeSample], to end: CGPoint, state: State, precedingCount: Int) {
+        if hypot(end.x - state.smoothed.x, end.y - state.smoothed.y) >= StrokeProcessor.minimumSpacing {
+            samples.append(StrokeSample(point: end, radius: state.radius))
+        } else if precedingCount + samples.count > 1, !samples.isEmpty {
+            samples[samples.count - 1].point = end
         }
     }
 }

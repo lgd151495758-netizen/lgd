@@ -125,6 +125,10 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
     private var livePoints: [InkPoint] = []
     private var liveStartTime: TimeInterval = 0
     private var pendingEstimates: [NSNumber: Int] = [:]
+    /// Incremental live stroke rendering (frozen prefix sublayer + per-event tail outline).
+    private let liveRenderer = LiveStrokeRenderer()
+    private let scratchFrozenTranslation = TranslatedPathCache()
+    private let floatingCardCache = ProjectedFloatingCardCache()
     private var pendingItems: [PendingItem] = []
 
     // Draw-and-hold shape snapping
@@ -540,7 +544,8 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
         viewportRecordWork?.cancel()
         viewportRecordWork = nil
         recordCurrentViewport()
-        session.saveNow()
+        // Enqueued on the serial IO queue (falls back to a synchronous save when the app is not active).
+        session.saveNowInBackground()
         if isTabActive, !view.isHidden, webView.bounds.width > 0 {
             saveThumbnail()
         }
@@ -730,7 +735,7 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
             zoomScale: 1.0,
             pageIndex: nil
         ))
-        session.saveNow()
+        session.saveNowInBackground()
         hasRestoredViewport = false
         let now = CFAbsoluteTimeGetCurrent()
         if now - lastWebContentCrashAt < 10.0 {
@@ -1029,6 +1034,7 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
         }
         if pointIndex < livePoints.count {
             livePoints[pointIndex].force = forceValue(touch)
+            liveRenderer.invalidate(fromPointIndex: pointIndex)
         }
     }
 
@@ -2390,6 +2396,7 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
         livePoints.removeAll(keepingCapacity: true)
         pendingEstimates.removeAll()
         liveStartTime = touch.timestamp
+        liveRenderer.reset()
 
         configureLiveLayerForCurrentTool()
 
@@ -2598,11 +2605,24 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
 
     private func updateLiveStroke(predicted: [UITouch]) {
         guard !livePoints.isEmpty else { return }
-        let stroke = makeStroke(points: livePoints + predicted.map { inkPoint(from: $0) })
-        setLivePath(stroke.outlinePath(transform: viewTransform(), finished: false))
+        let predictedPoints = predicted.map { inkPoint(from: $0) }
+        let transform = viewTransform()
+        // Incremental path: only the tail is re-outlined; the stable prefix lives in a frozen sublayer.
+        if let tail = liveRenderer.render(points: livePoints, predicted: predictedPoints,
+                                          template: makeStroke(points: []), transform: transform,
+                                          liveLayer: liveLayer) {
+            setLivePath(tail, keepFrozenPrefix: true)
+            return
+        }
+        let stroke = makeStroke(points: livePoints + predictedPoints)
+        setLivePath(stroke.outlinePath(transform: transform, finished: false))
     }
 
-    private func setLivePath(_ path: CGPath?, fillPath: CGPath? = nil, fillColor: CGColor? = nil) {
+    private func setLivePath(_ path: CGPath?, fillPath: CGPath? = nil, fillColor: CGColor? = nil,
+                             keepFrozenPrefix: Bool = false) {
+        if !keepFrozenPrefix {
+            liveRenderer.reset()
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         liveLayer.path = path
@@ -2839,7 +2859,12 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
                 let offset: CGPoint = (session.scratchpadSplitMode == .full)
                     ? .zero
                     : stickyCanvasFrameInView().origin
-                let shifted = scratch.translated(by: offset)
+                // The long frozen live-stroke prefix rarely changes: translate it through a cache instead of
+                // copying it on every pencil event.
+                var scratchLive = scratch
+                let scratchFrozen = scratchLive.frozenStrokePath
+                scratchLive.frozenStrokePath = nil
+                let shifted = scratchLive.translated(by: offset)
                 let state = LiveOverlayState(
                     sourceSize: captureRect.size,
                     captureOriginY: captureRect.minY,
@@ -2855,7 +2880,8 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
                     laserCorePath: shifted.laserCorePath,
                     laserColor: shifted.laserColor,
                     laserOpacity: shifted.laserOpacity,
-                    geometryAid: shifted.geometryAid
+                    geometryAid: shifted.geometryAid,
+                    strokeFrozenPath: scratchFrozenTranslation.translated(scratchFrozen, by: offset)
                 )
                 PresentationCenter.shared.updateLiveOverlay(state)
                 return
@@ -2913,7 +2939,8 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
             laserCorePath: laserFrame.corePath,
             laserColor: laserFrame.glowColor,
             laserOpacity: laserFrame.opacity,
-            geometryAid: projectedAid
+            geometryAid: projectedAid,
+            strokeFrozenPath: liveLayer.path == nil ? nil : liveRenderer.displayedFrozenPath
         )
         PresentationCenter.shared.updateLiveOverlay(state)
     }
@@ -3018,9 +3045,17 @@ extension WebEditorViewController: PresentationContentSource {
             let maxWidth = PresentationCenter.shared.preferredSnapshotMaxWidthPoints
             config.snapshotWidth = NSNumber(value: min(Double(htmlCapture.width), maxWidth))
             config.afterScreenUpdates = false
+            // Composite at the external display's needed resolution (not a fixed 2x) and reuse the
+            // pre-rendered shadowed card (rasterized once at the previous 2x look) instead of blurring per frame.
+            let outputScale = PresentationCenter.shared.preferredPDFCaptureScale(
+                forCaptureWidth: captureRect.width,
+                screenScale: UIScreen.main.scale
+            )
+            let cardScale = min(max(UIScreen.main.scale, 1), 2)
+            let cardCache = floatingCardCache
             webView.takeSnapshot(with: config) { htmlImage, _ in
                 let format = UIGraphicsImageRendererFormat()
-                format.scale = min(max(UIScreen.main.scale, 1), 2)
+                format.scale = outputScale
                 format.opaque = true
                 let renderer = UIGraphicsImageRenderer(size: captureRect.size, format: format)
                 let composite = renderer.image { rendererCtx in
@@ -3031,22 +3066,7 @@ extension WebEditorViewController: PresentationContentSource {
                         htmlImage.draw(in: CGRect(origin: .zero, size: htmlCapture.size))
                     }
                     // Soft card elevation shadow + rounded sticky paper card (no iPad header or corner grips).
-                    let rounded = UIBezierPath(roundedRect: cardRect, cornerRadius: 10)
-                    ctx.saveGState()
-                    ctx.setShadow(offset: CGSize(width: 0, height: 4), blur: 12,
-                                  color: UIColor.black.withAlphaComponent(0.18).cgColor)
-                    UIColor.white.setFill()
-                    rounded.fill()
-                    ctx.restoreGState()
-
-                    ctx.saveGState()
-                    rounded.addClip()
-                    stickyImage.draw(in: cardRect)
-                    ctx.restoreGState()
-
-                    UIColor(red: 0.78, green: 0.70, blue: 0.52, alpha: 0.75).setStroke()
-                    rounded.lineWidth = 1.0
-                    rounded.stroke()
+                    cardCache.draw(content: stickyImage, in: cardRect, scale: cardScale)
                 }
                 completion(composite, captureRect.size)
             }

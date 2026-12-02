@@ -44,6 +44,9 @@ struct ExportDocumentSheet: View {
     @State private var exportResult: ExportResult?
     @State private var backupURL: URL?
     @State private var errorMessage: String?
+    /// Caches the on-disk annotations (Library export without an open session) so SwiftUI body
+    /// re-evaluations (picker/toggle changes) never re-read and re-decode `annotations.json`.
+    @StateObject private var diskSnapshot = ExportDiskAnnotationsCache()
 
     init(meta: DocumentMeta,
          library: LibraryStore,
@@ -67,8 +70,16 @@ struct ExportDocumentSheet: View {
         return library.loadAnnotations(for: meta.id)
     }
 
+    /// Same as `currentAnnotations`, but the disk fallback is loaded at most once per sheet instance.
+    private var displayedAnnotations: DocumentAnnotations {
+        if activeSession != nil {
+            return currentAnnotations
+        }
+        return diskSnapshot.annotations { library.loadAnnotations(for: meta.id) }
+    }
+
     var body: some View {
-        let annotations = currentAnnotations
+        let annotations = displayedAnnotations
         let nonEmptyScratchCount = annotations.nonEmptyScratchpadPages.count
 
         NavigationStack {
@@ -200,7 +211,9 @@ struct ExportDocumentSheet: View {
     private func runExport() {
         guard !isExporting else { return }
         errorMessage = nil
-        activeSession?.saveNow()
+        // Export renders from the in-memory `currentAnnotations` below, so the durability save can run
+        // on the serial background IO queue instead of blocking the main thread.
+        activeSession?.saveNowInBackground()
         isExporting = true
         let annotations = currentAnnotations
         Task { @MainActor in
@@ -236,6 +249,21 @@ struct ExportDocumentSheet: View {
                 errorMessage = error.localizedDescription
             }
         }
+    }
+}
+
+/// Lazily loads and memoizes a document's on-disk annotations for `ExportDocumentSheet`.
+/// Not `@Published`: filling the cache during `body` never triggers an extra view update.
+final class ExportDiskAnnotationsCache: ObservableObject {
+    private var cached: DocumentAnnotations?
+
+    func annotations(load: () -> DocumentAnnotations) -> DocumentAnnotations {
+        if let cached {
+            return cached
+        }
+        let loaded = load()
+        cached = loaded
+        return loaded
     }
 }
 

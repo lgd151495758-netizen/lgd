@@ -26,8 +26,21 @@ final class TabDeckViewController: UIViewController {
     private var currentActiveID: UUID?
     private var currentWorkspaceVisible: Bool = false
     private var memoryWarningObserver: NSObjectProtocol?
+    /// IDs of open tabs whose editors were hibernated (LRU cap or memory warning). They are remounted
+    /// only when activated again, never eagerly by the warm-up loop, so freed memory is not rebuilt.
+    private var hibernatedIDs: Set<UUID> = []
+    /// Monotonic deadline (`ProcessInfo.systemUptime`) until which the deck stays in low-memory mode
+    /// after a memory warning: no warm-up and only the active editor is kept mounted.
+    private var memoryPressureDeadline: TimeInterval = 0
+    /// Seconds after a memory warning during which only the active tab stays mounted.
+    var memoryPressureCooldown: TimeInterval = 60
 
     var liveControllerCount: Int { controllers.count }
+
+    /// `true` while recovering from a recent memory warning.
+    var isUnderMemoryPressure: Bool {
+        ProcessInfo.processInfo.systemUptime < memoryPressureDeadline
+    }
 
     deinit {
         if let memoryWarningObserver {
@@ -45,9 +58,16 @@ final class TabDeckViewController: UIViewController {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                self?.hibernateInactiveTabs(keepingAtMost: 1)
+                self?.handleMemoryWarning()
             }
         }
+    }
+
+    /// Drops every inactive editor and enters a cooldown so the next `sync()` does not immediately
+    /// re-create them (avoiding warning → free → rebuild → jetsam cycles on 4GB iPads).
+    func handleMemoryWarning() {
+        memoryPressureDeadline = ProcessInfo.processInfo.systemUptime + max(0, memoryPressureCooldown)
+        hibernateInactiveTabs(keepingAtMost: 1)
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -97,6 +117,7 @@ final class TabDeckViewController: UIViewController {
         for id in candidates {
             guard controllers.count > cap else { break }
             evictController(for: id, releasePresentation: false)
+            hibernatedIDs.insert(id)
         }
     }
 
@@ -106,25 +127,32 @@ final class TabDeckViewController: UIViewController {
         // 1. Remove closed tabs cleanly.
         let openIDs = Set(tabs.map(\.id))
         lruOrder.removeAll { !openIDs.contains($0) }
+        hibernatedIDs = hibernatedIDs.intersection(openIDs)
         for id in Array(controllers.keys) where !openIDs.contains(id) {
             let wasCurrent = (currentActiveID == id)
             evictController(for: id, releasePresentation: wasCurrent && tabs.isEmpty)
+            hibernatedIDs.remove(id)
             if wasCurrent {
                 currentActiveID = nil
             }
         }
 
         // 2. Always ensure the active tab is mounted (reviving it if previously hibernated),
-        //    plus warm other open tabs up to the LRU memory cap.
-        let limit = max(1, maxLiveControllers)
+        //    plus warm other never-mounted open tabs up to the LRU memory cap. Hibernated tabs are
+        //    only remounted on activation, and warm-up is skipped entirely during the post-warning
+        //    cooldown (where the effective cap is 1: just the active editor).
+        let underPressure = isUnderMemoryPressure
+        let limit = underPressure ? 1 : max(1, maxLiveControllers)
         if let activeTabID,
            controllers[activeTabID] == nil,
            let activeTab = tabs.first(where: { $0.id == activeTabID }) {
             mountController(for: activeTab, library: library)
         }
-        for tab in tabs where controllers[tab.id] == nil {
-            guard controllers.count < limit else { break }
-            mountController(for: tab, library: library)
+        if !underPressure {
+            for tab in tabs where controllers[tab.id] == nil && !hibernatedIDs.contains(tab.id) {
+                guard controllers.count < limit else { break }
+                mountController(for: tab, library: library)
+            }
         }
 
         // Track LRU recency so active tab is always most recently used.
@@ -180,6 +208,7 @@ final class TabDeckViewController: UIViewController {
         }
         controllers.removeAll()
         lruOrder.removeAll()
+        hibernatedIDs.removeAll()
         currentActiveID = nil
         currentWorkspaceVisible = false
     }
@@ -208,6 +237,7 @@ final class TabDeckViewController: UIViewController {
         child.didMove(toParent: self)
         child.setTabActive(false, releasePresentation: false)
         controllers[tab.id] = child
+        hibernatedIDs.remove(tab.id)
         touchLRU(tab.id)
     }
 

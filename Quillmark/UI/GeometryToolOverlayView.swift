@@ -11,16 +11,24 @@ final class GeometryToolOverlayView: UIView, UIGestureRecognizerDelegate {
             setNeedsDisplay()
         }
     }
+    // Perf: every property below only re-rasterizes the old + new on-screen footprint of the element it
+    // affects (`setNeedsDisplay(_:)` dirty rects) instead of the whole full-screen transparent overlay.
+    // `draw(_:)` still draws everything (clipped by UIKit), so full redraws (rotation, resize, trait
+    // changes) are unchanged. The active lasso loop is a Core Animation sublayer and never hits `draw(_:)`.
     var compass = CompassState() {
         didSet {
             guard compass != oldValue else { return }
-            setNeedsDisplay()
+            guard aid == .compass else { return }
+            invalidateRegion(compassDirtyRect(for: oldValue))
+            invalidateRegion(compassDirtyRect(for: compass))
         }
     }
     var protractor = ProtractorState() {
         didSet {
             guard protractor != oldValue else { return }
-            setNeedsDisplay()
+            guard aid == .protractor else { return }
+            invalidateRegion(protractorDirtyRect(for: oldValue))
+            invalidateRegion(protractorDirtyRect(for: protractor))
         }
     }
     /// Selected geometric shape for post-creation vertex editing & quick actions (iPad-only).
@@ -28,22 +36,23 @@ final class GeometryToolOverlayView: UIView, UIGestureRecognizerDelegate {
         didSet {
             guard selectedShape != oldValue else { return }
             updateVisibility()
-            setNeedsDisplay()
+            invalidateRegion(selectedShapeDirtyRect(for: oldValue))
+            invalidateRegion(selectedShapeDirtyRect(for: selectedShape))
         }
     }
     /// Hides the floating mini-bar while actively dragging a vertex/shape for an unobstructed view.
     var isEditingSelectedShape = false {
         didSet {
             guard isEditingSelectedShape != oldValue else { return }
-            setNeedsDisplay()
+            invalidateRegion(selectedShapeDirtyRect(for: selectedShape))
         }
     }
     /// Freehand lasso loop currently being drawn in view coordinates (iPad-only).
+    /// Rendered by `activeLassoLayer`; change detection is O(1) (no `oldValue` array compare/copy).
     var activeLassoPath: [CGPoint] = [] {
         didSet {
-            guard activeLassoPath != oldValue else { return }
+            guard syncActiveLassoLayer() else { return }
             updateVisibility()
-            setNeedsDisplay()
         }
     }
     /// Active lasso multi-stroke selection box, corner handles & quick-action bar (iPad-only).
@@ -51,28 +60,29 @@ final class GeometryToolOverlayView: UIView, UIGestureRecognizerDelegate {
         didSet {
             guard lassoSelection != oldValue else { return }
             updateVisibility()
-            setNeedsDisplay()
+            invalidateRegion(lassoSelectionDirtyRect(for: oldValue))
+            invalidateRegion(lassoSelectionDirtyRect(for: lassoSelection))
         }
     }
     /// Hides the lasso floating bar while actively moving or scaling the selection.
     var isTransformingLasso = false {
         didSet {
             guard isTransformingLasso != oldValue else { return }
-            setNeedsDisplay()
+            invalidateRegion(lassoSelectionDirtyRect(for: lassoSelection))
         }
     }
     /// Active sweep readout while drawing an arc with the compass.
     var activeCompassSweep: CompassSweep? {
         didSet {
             guard activeCompassSweep != oldValue else { return }
-            setNeedsDisplay()
+            invalidateCompassFootprint()
         }
     }
     /// Live radius readout while resizing the compass.
     var isResizingCompass = false {
         didSet {
             guard isResizingCompass != oldValue else { return }
-            setNeedsDisplay()
+            invalidateCompassFootprint()
         }
     }
     /// Currently snapped target in view coordinates (rendered as an emerald crosshair).
@@ -80,19 +90,21 @@ final class GeometryToolOverlayView: UIView, UIGestureRecognizerDelegate {
         didSet {
             guard activeSnapPoint != oldValue else { return }
             updateVisibility()
-            setNeedsDisplay()
+            invalidateRegion(Self.snapDirtyRect(at: oldValue))
+            invalidateRegion(Self.snapDirtyRect(at: activeSnapPoint))
         }
     }
     var activeSnapKind: SnapKind? {
         didSet {
             guard activeSnapKind != oldValue else { return }
-            setNeedsDisplay()
+            invalidateRegion(Self.snapDirtyRect(at: activeSnapPoint))
         }
     }
+    /// Only used for the compass pen-foot dot.
     var activeStrokeColor: UIColor = .label {
         didSet {
             guard activeStrokeColor != oldValue else { return }
-            setNeedsDisplay()
+            invalidateCompassFootprint()
         }
     }
 
@@ -120,6 +132,20 @@ final class GeometryToolOverlayView: UIView, UIGestureRecognizerDelegate {
         contentMode = .redraw
         isHidden = true
 
+        activeLassoLayer.lineWidth = 1.8
+        activeLassoLayer.lineCap = .round
+        activeLassoLayer.lineJoin = .round
+        activeLassoLayer.lineDashPattern = [NSNumber(value: 6), NSNumber(value: 4)]
+        activeLassoLayer.lineDashPhase = 0
+        activeLassoLayer.fillRule = .nonZero
+        activeLassoLayer.frame = bounds
+        layer.addSublayer(activeLassoLayer)
+        applyActiveLassoColors()
+        registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self]) {
+            (view: GeometryToolOverlayView, _: UITraitCollection) in
+            view.applyActiveLassoColors()
+        }
+
         let fingerTypes = [
             NSNumber(value: UITouch.TouchType.direct.rawValue),
             NSNumber(value: UITouch.TouchType.indirectPointer.rawValue),
@@ -140,6 +166,189 @@ final class GeometryToolOverlayView: UIView, UIGestureRecognizerDelegate {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard activeLassoLayer.frame != bounds else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        activeLassoLayer.frame = bounds
+        CATransaction.commit()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        let scale = traitCollection.displayScale
+        if scale > 0 {
+            activeLassoLayer.contentsScale = scale
+        }
+        applyActiveLassoColors()
+    }
+
+    // MARK: Active lasso layer (incremental, never triggers draw(_:))
+
+    /// Dashed translucent freehand lasso loop. Same fill/stroke/dash as the former `draw(_:)` code path,
+    /// but extended incrementally per appended pencil point and composited by Core Animation.
+    private let activeLassoLayer = CAShapeLayer()
+    /// Open polyline through every rendered lasso point (a closed copy is handed to the layer).
+    private var activeLassoOpenPath = CGMutablePath()
+    private var lassoRenderedCount = 0
+    private var lassoRenderedFirst = CGPoint.zero
+    private var lassoRenderedMiddle = CGPoint.zero
+    private var lassoRenderedLast = CGPoint.zero
+
+    private func applyActiveLassoColors() {
+        let traits = traitCollection
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        activeLassoLayer.fillColor = UIColor.systemBlue.withAlphaComponent(0.08).resolvedColor(with: traits).cgColor
+        activeLassoLayer.strokeColor = UIColor.systemBlue.withAlphaComponent(0.85).resolvedColor(with: traits).cgColor
+        CATransaction.commit()
+    }
+
+    /// Mirrors `activeLassoPath` into `activeLassoLayer`. Uses O(1) change detection (count plus
+    /// first/middle/last samples); appended points extend the cached path, anything else rebuilds it.
+    /// Returns `false` when nothing changed.
+    private func syncActiveLassoLayer() -> Bool {
+        let points = activeLassoPath
+        let count = points.count
+        let rendered = lassoRenderedCount
+        if count == rendered {
+            if count == 0 { return false }
+            if points[0] == lassoRenderedFirst,
+               points[count / 2] == lassoRenderedMiddle,
+               points[count - 1] == lassoRenderedLast {
+                return false
+            }
+        }
+
+        if count == 0 {
+            activeLassoOpenPath = CGMutablePath()
+        } else if rendered > 0, count > rendered,
+                  points[0] == lassoRenderedFirst,
+                  points[rendered / 2] == lassoRenderedMiddle,
+                  points[rendered - 1] == lassoRenderedLast {
+            for i in rendered..<count {
+                activeLassoOpenPath.addLine(to: points[i])
+            }
+        } else {
+            let path = CGMutablePath()
+            path.move(to: points[0])
+            for i in 1..<count {
+                path.addLine(to: points[i])
+            }
+            activeLassoOpenPath = path
+        }
+
+        lassoRenderedCount = count
+        if count > 0 {
+            lassoRenderedFirst = points[0]
+            lassoRenderedMiddle = points[count / 2]
+            lassoRenderedLast = points[count - 1]
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if count >= 2, let closed = activeLassoOpenPath.mutableCopy() {
+            closed.closeSubpath()
+            activeLassoLayer.path = closed
+        } else {
+            activeLassoLayer.path = nil
+        }
+        CATransaction.commit()
+        return true
+    }
+
+    // MARK: Dirty-region invalidation
+
+    /// Generous footprint margin for drop shadows (blur <= 10, offset 2), stroke widths and glyph overflow.
+    private static let footprintMargin: CGFloat = 16
+
+    private func invalidateRegion(_ rect: CGRect) {
+        guard !rect.isNull else { return }
+        if rect.isInfinite {
+            setNeedsDisplay()
+            return
+        }
+        let clipped = rect.integral.intersection(bounds)
+        guard !clipped.isNull, !clipped.isEmpty else { return }
+        setNeedsDisplay(clipped)
+    }
+
+    private func invalidateCompassFootprint() {
+        guard aid == .compass else { return }
+        invalidateRegion(compassDirtyRect(for: compass))
+    }
+
+    /// Everything `drawCompassBody(includeControls: true)` can touch for `compass`, independent of
+    /// sweep / resize / lock state (readout pill and resize handle are always included).
+    private func compassDirtyRect(for compass: CompassState) -> CGRect {
+        let c = compass.center
+        let r = compass.radius
+        let foot = compass.penFoot
+        let hinge = Self.compassHingePoint(center: c, foot: foot, radius: r)
+        let handle = compass.resizeHandleCenter
+        var rect = CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)
+        rect = rect.union(CGRect(x: c.x - 18, y: c.y - 18, width: 36, height: 36))
+        rect = rect.union(CGRect(x: foot.x - 8, y: foot.y - 8, width: 16, height: 16))
+        rect = rect.union(CGRect(x: hinge.x - 8, y: hinge.y - 8, width: 16, height: 16))
+        rect = rect.union(CGRect(x: handle.x - 16, y: handle.y - 16, width: 32, height: 32))
+        // Live sweep / radius readout pill centered 34pt above the needle.
+        rect = rect.union(CGRect(x: c.x - 90, y: c.y - 34 - 22, width: 180, height: 44))
+        rect = rect.insetBy(dx: -Self.footprintMargin, dy: -Self.footprintMargin)
+        rect = rect.union(compass.actionBarFrame(in: bounds)
+            .insetBy(dx: -Self.footprintMargin, dy: -Self.footprintMargin))
+        return rect
+    }
+
+    /// Everything `drawProtractorBody(includeControls: true)` can touch for `protractor`.
+    private func protractorDirtyRect(for protractor: ProtractorState) -> CGRect {
+        let c = protractor.center
+        // Dial, ticks, wedge, knobs and dashed sightlines all stay within `radius + 88`.
+        let reach = protractor.radius + 88
+        var rect = CGRect(x: c.x - reach, y: c.y - reach, width: reach * 2, height: reach * 2)
+        rect = rect.union(CGRect(x: c.x - 18, y: c.y - 18, width: 36, height: 36))
+        for h in [protractor.ray1HandleCenter, protractor.ray2HandleCenter] {
+            rect = rect.union(CGRect(x: h.x - 15, y: h.y - 15, width: 30, height: 30))
+        }
+        // Large degree readout badge (may be clamped inside the view away from the dial).
+        let badge = Self.protractorBadgeCenter(for: protractor, in: bounds)
+        rect = rect.union(CGRect(x: badge.x - 100, y: badge.y - 28, width: 200, height: 56))
+        rect = rect.insetBy(dx: -Self.footprintMargin, dy: -Self.footprintMargin)
+        rect = rect.union(protractor.actionBarFrame(in: bounds)
+            .insetBy(dx: -Self.footprintMargin, dy: -Self.footprintMargin))
+        return rect
+    }
+
+    private func selectedShapeDirtyRect(for selected: SelectedShapeOverlay?) -> CGRect {
+        guard let selected = selected else { return .null }
+        var rect = selected.boundingBox.insetBy(dx: -6, dy: -6)
+        for pt in selected.handles {
+            rect = rect.union(CGRect(x: pt.x - 9, y: pt.y - 9, width: 18, height: 18))
+        }
+        rect = rect.insetBy(dx: -Self.footprintMargin, dy: -Self.footprintMargin)
+        rect = rect.union(selected.actionBarFrame(in: bounds)
+            .insetBy(dx: -Self.footprintMargin, dy: -Self.footprintMargin))
+        return rect
+    }
+
+    private func lassoSelectionDirtyRect(for lasso: LassoSelectionOverlay?) -> CGRect {
+        guard let lasso = lasso else { return .null }
+        var rect = lasso.paddedBox
+        for (_, pt) in lasso.handlePositions() {
+            rect = rect.union(CGRect(x: pt.x - 8, y: pt.y - 8, width: 16, height: 16))
+        }
+        rect = rect.insetBy(dx: -Self.footprintMargin, dy: -Self.footprintMargin)
+        rect = rect.union(lasso.actionBarFrame(in: bounds)
+            .insetBy(dx: -Self.footprintMargin, dy: -Self.footprintMargin))
+        return rect
+    }
+
+    /// Crosshair (±14pt) plus the kind label pill centered 24pt above the snap point.
+    private static func snapDirtyRect(at point: CGPoint?) -> CGRect {
+        guard let p = point else { return .null }
+        return CGRect(x: p.x - 60, y: p.y - 60, width: 120, height: 84)
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
@@ -221,9 +430,7 @@ final class GeometryToolOverlayView: UIView, UIGestureRecognizerDelegate {
 
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
-        if !activeLassoPath.isEmpty {
-            drawActiveLassoPath(in: ctx)
-        }
+        // The active freehand lasso loop is rendered by `activeLassoLayer` (see `syncActiveLassoLayer`).
         if let lasso = lassoSelection {
             drawLassoSelection(lasso, in: ctx)
         }
@@ -238,28 +445,6 @@ final class GeometryToolOverlayView: UIView, UIGestureRecognizerDelegate {
         if let snap = activeSnapPoint {
             drawSnapIndicator(at: snap, kind: activeSnapKind, in: ctx)
         }
-    }
-
-    private func drawActiveLassoPath(in ctx: CGContext) {
-        guard activeLassoPath.count >= 2 else { return }
-        ctx.saveGState()
-        let path = UIBezierPath()
-        path.move(to: activeLassoPath[0])
-        for pt in activeLassoPath.dropFirst() {
-            path.addLine(to: pt)
-        }
-        path.close()
-        UIColor.systemBlue.withAlphaComponent(0.08).setFill()
-        path.fill()
-
-        ctx.setStrokeColor(UIColor.systemBlue.withAlphaComponent(0.85).cgColor)
-        ctx.setLineWidth(1.8)
-        ctx.setLineCap(.round)
-        ctx.setLineJoin(.round)
-        ctx.setLineDash(phase: 0, lengths: [6, 4])
-        ctx.addPath(path.cgPath)
-        ctx.strokePath()
-        ctx.restoreGState()
     }
 
     private func drawLassoSelection(_ lasso: LassoSelectionOverlay, in ctx: CGContext) {
@@ -475,18 +660,7 @@ final class GeometryToolOverlayView: UIView, UIGestureRecognizerDelegate {
         ctx.restoreGState()
 
         // 3. Sleek two-legged drafting compass frame (needle leg + pencil leg meeting at top hinge)
-        let mid = CGPoint(x: (c.x + foot.x) / 2, y: (c.y + foot.y) / 2)
-        let dx = foot.x - c.x
-        let dy = foot.y - c.y
-        let len = max(1, hypot(dx, dy))
-        var nx = -dy / len
-        var ny = dx / len
-        if ny > 0 {
-            nx = -nx
-            ny = -ny
-        }
-        let legHeight = max(56, min(115, r * 0.72 + 26))
-        let hinge = CGPoint(x: mid.x + nx * legHeight, y: mid.y + ny * legHeight)
+        let hinge = compassHingePoint(center: c, foot: foot, radius: r)
 
         ctx.saveGState()
         ctx.setShadow(offset: CGSize(width: 0, height: 2), blur: 6,
@@ -580,6 +754,22 @@ final class GeometryToolOverlayView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    /// Top hinge of the two-legged compass frame (shared by drawing and dirty-region math).
+    private static func compassHingePoint(center c: CGPoint, foot: CGPoint, radius r: CGFloat) -> CGPoint {
+        let mid = CGPoint(x: (c.x + foot.x) / 2, y: (c.y + foot.y) / 2)
+        let dx = foot.x - c.x
+        let dy = foot.y - c.y
+        let len = max(1, hypot(dx, dy))
+        var nx = -dy / len
+        var ny = dx / len
+        if ny > 0 {
+            nx = -nx
+            ny = -ny
+        }
+        let legHeight = max(56, min(115, r * 0.72 + 26))
+        return CGPoint(x: mid.x + nx * legHeight, y: mid.y + ny * legHeight)
+    }
+
     private static func drawCompassActionBar(_ compass: CompassState, in bounds: CGRect, ctx: CGContext) {
         let bar = compass.actionBarFrame(in: bounds)
         let buttons = compass.buttonFrames(in: bounds)
@@ -624,14 +814,25 @@ final class GeometryToolOverlayView: UIView, UIGestureRecognizerDelegate {
         drawCenteredText("○整圆", in: buttons.fullCircle, font: font, color: .systemBlue)
     }
 
+    /// Pre-rendered frosted dial disc + soft drop shadow (keyed by radius & scale), so moving or rotating
+    /// the protractor never re-runs the CPU Gaussian shadow blur.
+    private let protractorDialCache = GeometryDialShadowCache()
+
     private func drawProtractor(in ctx: CGContext) {
-        Self.drawProtractorBody(protractor, in: bounds, ctx: ctx, includeControls: true)
+        Self.drawProtractorBody(protractor, in: bounds, ctx: ctx, includeControls: true,
+                                dialCache: protractorDialCache, dialScale: contentScaleFactor)
     }
 
+    /// - Parameters:
+    ///   - dialCache: Optional cache for the shadowed dial disc. When `nil` (e.g. the projection
+    ///     renderer) the disc and its shadow are drawn live exactly as before.
+    ///   - dialScale: Backing scale of `ctx`, used to rasterize the cached disc crisply.
     static func drawProtractorBody(_ protractor: ProtractorState,
                                    in bounds: CGRect,
                                    ctx: CGContext,
-                                   includeControls: Bool) {
+                                   includeControls: Bool,
+                                   dialCache: GeometryDialShadowCache? = nil,
+                                   dialScale: CGFloat = 0) {
         let c = protractor.center
         let r = protractor.radius
         let sweep = protractor.sweep
@@ -639,12 +840,12 @@ final class GeometryToolOverlayView: UIView, UIGestureRecognizerDelegate {
         let dialRect = CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)
 
         // 1. Always-light translucent frosted dial so dark mode never dims white exam pages underneath.
-        ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 0, height: 2), blur: 10,
-                      color: UIColor.black.withAlphaComponent(0.14).cgColor)
-        UIColor(white: 0.98, alpha: 0.78).setFill()
-        ctx.fillEllipse(in: dialRect)
-        ctx.restoreGState()
+        if let dialCache = dialCache, let disc = dialCache.image(radius: r, scale: dialScale) {
+            let side = disc.size.width
+            disc.draw(in: CGRect(x: c.x - side / 2, y: c.y - side / 2, width: side, height: side))
+        } else {
+            GeometryDialShadowCache.drawDialDisc(in: ctx, rect: dialRect)
+        }
 
         ctx.saveGState()
         UIColor(white: 0.15, alpha: 0.28).setStroke()
@@ -705,9 +906,15 @@ final class GeometryToolOverlayView: UIView, UIGestureRecognizerDelegate {
         }
 
         // 3. Precision degree ticks anchored at Ray 1 = 0° in the active sweep direction.
+        // Ticks never overlap, so stroking each of the 3 weight classes as one batched path is
+        // pixel-identical to 72 individual strokes; labels are drawn afterwards (still above their tick).
         let tickDir: CGFloat = sweep.clockwise ? 1 : -1
         ctx.saveGState()
         let tickFont = UIFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium)
+        let minorTicks = CGMutablePath()
+        let major10Ticks = CGMutablePath()
+        let major30Ticks = CGMutablePath()
+        var tickLabels: [(text: String, rect: CGRect)] = []
         for deg in stride(from: 0, to: 360, by: 5) {
             let theta = protractor.ray1Angle + tickDir * CGFloat(deg) * .pi / 180
             let cosT = cos(theta)
@@ -715,20 +922,31 @@ final class GeometryToolOverlayView: UIView, UIGestureRecognizerDelegate {
             let isMajor30 = (deg % 30 == 0)
             let isMajor10 = (deg % 10 == 0)
             let tickLen: CGFloat = isMajor30 ? 11 : (isMajor10 ? 7.5 : 4)
-            let alpha: CGFloat = isMajor30 ? 0.62 : (isMajor10 ? 0.38 : 0.22)
-            ctx.setStrokeColor(UIColor(white: 0.12, alpha: alpha).cgColor)
-            ctx.setLineWidth(isMajor30 ? 1.3 : 0.8)
-            ctx.move(to: CGPoint(x: c.x + (r - tickLen) * cosT, y: c.y + (r - tickLen) * sinT))
-            ctx.addLine(to: CGPoint(x: c.x + r * cosT, y: c.y + r * sinT))
-            ctx.strokePath()
+            let ticks = isMajor30 ? major30Ticks : (isMajor10 ? major10Ticks : minorTicks)
+            ticks.move(to: CGPoint(x: c.x + (r - tickLen) * cosT, y: c.y + (r - tickLen) * sinT))
+            ticks.addLine(to: CGPoint(x: c.x + r * cosT, y: c.y + r * sinT))
 
             if isMajor30 && deg <= 180 {
                 let labelR = r - 22
                 let lp = CGPoint(x: c.x + labelR * cosT, y: c.y + labelR * sinT)
-                let rect = CGRect(x: lp.x - 16, y: lp.y - 7, width: 32, height: 14)
-                drawCenteredText("\(deg)°", in: rect, font: tickFont,
-                                 color: UIColor(white: 0.20, alpha: 0.88))
+                tickLabels.append((text: "\(deg)°", rect: CGRect(x: lp.x - 16, y: lp.y - 7, width: 32, height: 14)))
             }
+        }
+        ctx.setStrokeColor(UIColor(white: 0.12, alpha: 0.22).cgColor)
+        ctx.setLineWidth(0.8)
+        ctx.addPath(minorTicks)
+        ctx.strokePath()
+        ctx.setStrokeColor(UIColor(white: 0.12, alpha: 0.38).cgColor)
+        ctx.setLineWidth(0.8)
+        ctx.addPath(major10Ticks)
+        ctx.strokePath()
+        ctx.setStrokeColor(UIColor(white: 0.12, alpha: 0.62).cgColor)
+        ctx.setLineWidth(1.3)
+        ctx.addPath(major30Ticks)
+        ctx.strokePath()
+        let tickLabelColor = UIColor(white: 0.20, alpha: 0.88)
+        for label in tickLabels {
+            drawCenteredText(label.text, in: label.rect, font: tickFont, color: tickLabelColor)
         }
         ctx.restoreGState()
 
@@ -758,13 +976,7 @@ final class GeometryToolOverlayView: UIView, UIGestureRecognizerDelegate {
         ctx.restoreGState()
 
         // 6. Giant high-contrast automatic digital degree readout badge
-        let bisector = sweep.bisectorAngle
-        let badgeDist = r * 0.54
-        let rawBadgeCenter = CGPoint(x: c.x + badgeDist * cos(bisector), y: c.y + badgeDist * sin(bisector))
-        let badgeCenter = CGPoint(
-            x: min(max(44, rawBadgeCenter.x), max(44, bounds.width - 44)),
-            y: min(max(24, rawBadgeCenter.y), max(24, bounds.height - 24))
-        )
+        let badgeCenter = protractorBadgeCenter(for: protractor, in: bounds)
         let prefix = protractor.autoDetectedSource != nil ? "⚡ " : ""
         let readoutText = "\(prefix)\(protractor.formattedDegrees)"
         drawLargeAngleReadoutPill(readoutText, centeredAt: badgeCenter, accent: accent, in: ctx)
@@ -773,6 +985,18 @@ final class GeometryToolOverlayView: UIView, UIGestureRecognizerDelegate {
         if includeControls {
             drawProtractorActionBar(protractor, in: bounds, ctx: ctx)
         }
+    }
+
+    /// Center of the large degree readout badge (on the sweep bisector, clamped inside `bounds`).
+    private static func protractorBadgeCenter(for protractor: ProtractorState, in bounds: CGRect) -> CGPoint {
+        let c = protractor.center
+        let bisector = protractor.sweep.bisectorAngle
+        let badgeDist = protractor.radius * 0.54
+        let rawBadgeCenter = CGPoint(x: c.x + badgeDist * cos(bisector), y: c.y + badgeDist * sin(bisector))
+        return CGPoint(
+            x: min(max(44, rawBadgeCenter.x), max(44, bounds.width - 44)),
+            y: min(max(24, rawBadgeCenter.y), max(24, bounds.height - 24))
+        )
     }
 
     private static func drawProtractorRay(protractor: ProtractorState,

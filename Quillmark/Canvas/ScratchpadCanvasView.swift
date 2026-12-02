@@ -15,6 +15,9 @@ struct ScratchpadLiveOverlay {
     var laserColor: CGColor?
     var laserOpacity: Float = 1
     var geometryAid: ProjectedGeometryAid = .none
+    /// Frozen prefix of the live stroke (drawn with the same color/opacity as `strokePath`, which then
+    /// only holds the tail). `nil` when the live stroke is rendered as a single path.
+    var frozenStrokePath: CGPath? = nil
 
     var isEmpty: Bool {
         let hasGeometry: Bool
@@ -65,7 +68,8 @@ struct ScratchpadLiveOverlay {
             laserCorePath: laserCorePath?.copy(using: &t),
             laserColor: laserColor,
             laserOpacity: laserOpacity,
-            geometryAid: shiftedAid
+            geometryAid: shiftedAid,
+            frozenStrokePath: frozenStrokePath?.copy(using: &t)
         )
     }
 }
@@ -182,6 +186,8 @@ final class ScratchpadCanvasView: UIView, InkInputDelegate, UIScribbleInteractio
     private var livePoints: [InkPoint] = []
     private var liveStartTime: TimeInterval = 0
     private var pendingEstimates: [NSNumber: Int] = [:]
+    /// Incremental live stroke rendering (frozen prefix sublayer + per-event tail outline).
+    private let liveRenderer = LiveStrokeRenderer()
 
     // Draw-and-hold snapping
     private var holdTimer: DispatchWorkItem?
@@ -784,6 +790,7 @@ final class ScratchpadCanvasView: UIView, InkInputDelegate, UIScribbleInteractio
         }
         if pointIndex < livePoints.count {
             livePoints[pointIndex].force = forceValue(touch)
+            liveRenderer.invalidate(fromPointIndex: pointIndex)
         }
     }
 
@@ -1730,6 +1737,7 @@ final class ScratchpadCanvasView: UIView, InkInputDelegate, UIScribbleInteractio
         livePoints.removeAll(keepingCapacity: true)
         pendingEstimates.removeAll()
         liveStartTime = touch.timestamp
+        liveRenderer.reset()
         configureLiveLayerForCurrentTool()
         holdAnchorPoint = touch.location(in: self)
         append(event?.coalescedTouches(for: touch) ?? [touch])
@@ -1912,11 +1920,23 @@ final class ScratchpadCanvasView: UIView, InkInputDelegate, UIScribbleInteractio
 
     private func updateLiveStroke(predicted: [UITouch]) {
         guard !livePoints.isEmpty else { return }
-        let stroke = makeStroke(points: livePoints + predicted.map { inkPoint(from: $0) })
+        let predictedPoints = predicted.map { inkPoint(from: $0) }
+        // Incremental path: only the tail is re-outlined; the stable prefix lives in a frozen sublayer.
+        if let tail = liveRenderer.render(points: livePoints, predicted: predictedPoints,
+                                          template: makeStroke(points: []), transform: .identity,
+                                          liveLayer: liveLayer) {
+            setLivePath(tail, keepFrozenPrefix: true)
+            return
+        }
+        let stroke = makeStroke(points: livePoints + predictedPoints)
         setLivePath(stroke.outlinePath(finished: false))
     }
 
-    private func setLivePath(_ path: CGPath?, fillPath: CGPath? = nil, fillColor: CGColor? = nil) {
+    private func setLivePath(_ path: CGPath?, fillPath: CGPath? = nil, fillColor: CGColor? = nil,
+                             keepFrozenPrefix: Bool = false) {
+        if !keepFrozenPrefix {
+            liveRenderer.reset()
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         liveLayer.path = path
@@ -2122,7 +2142,8 @@ final class ScratchpadCanvasView: UIView, InkInputDelegate, UIScribbleInteractio
             laserCorePath: laserFrame.corePath,
             laserColor: laserFrame.glowColor,
             laserOpacity: laserFrame.opacity,
-            geometryAid: projectedAid
+            geometryAid: projectedAid,
+            frozenStrokePath: liveLayer.path == nil ? nil : liveRenderer.displayedFrozenPath
         )
         onLiveOverlayChanged?(overlay.isEmpty ? nil : overlay)
     }
