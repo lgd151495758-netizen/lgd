@@ -743,4 +743,110 @@ final class EfficiencyAndStabilityTests: XCTestCase {
         XCTAssertEqual(session.savedViewport?.zoomScale ?? -1, 1.0, accuracy: 0.001,
                        "OOM recovery must reset zoomScale to 1.0 to avoid deep-zoom reload crash loops")
     }
+
+    // MARK: 15. Render-Server Budget for Large Zoomed HTML Projection (AirPlay Drop Fix)
+
+    func testProjectionRenderBudgetBoundsSnapshotDutyCycleAndSize() {
+        // 1. Cheap snapshots impose no extra spacing; expensive ones are held to <= 25% duty cycle.
+        XCTAssertEqual(ProjectionRenderBudget.minimumInterval(averageCaptureDuration: 0), 0, accuracy: 0.0001)
+        XCTAssertEqual(ProjectionRenderBudget.minimumInterval(averageCaptureDuration: 0.02), 0.08, accuracy: 0.0001)
+        XCTAssertEqual(ProjectionRenderBudget.minimumInterval(averageCaptureDuration: 0.06), 0.24, accuracy: 0.0001)
+        XCTAssertEqual(ProjectionRenderBudget.minimumInterval(averageCaptureDuration: 0.5),
+                       ProjectionRenderBudget.maxIntervalSeconds, accuracy: 0.0001)
+
+        // 2. Fast attack, slow decay.
+        var avg = ProjectionRenderBudget.updatedAverage(0, sample: 0.02)
+        XCTAssertEqual(avg, 0.02, accuracy: 0.0001)
+        avg = ProjectionRenderBudget.updatedAverage(avg, sample: 0.12)
+        XCTAssertEqual(avg, 0.08, accuracy: 0.0001)
+        avg = ProjectionRenderBudget.updatedAverage(avg, sample: 0.0)
+        XCTAssertEqual(avg, 0.064, accuracy: 0.0001)
+
+        // 3. Snapshot width shrinks while moving / heavy / under memory pressure, never below the floor.
+        XCTAssertEqual(ProjectionRenderBudget.snapshotWidthScale(averageCaptureDuration: 0.01, isMoving: false,
+                                                                 memoryPressure: false), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(ProjectionRenderBudget.snapshotWidthScale(averageCaptureDuration: 0.05, isMoving: false,
+                                                                 memoryPressure: false), 0.75, accuracy: 0.0001)
+        XCTAssertEqual(ProjectionRenderBudget.snapshotWidthScale(averageCaptureDuration: 0.01, isMoving: true,
+                                                                 memoryPressure: false), 0.67, accuracy: 0.0001)
+        XCTAssertEqual(ProjectionRenderBudget.snapshotWidthScale(averageCaptureDuration: 0.2, isMoving: true,
+                                                                 memoryPressure: true), 0.6, accuracy: 0.0001)
+        XCTAssertEqual(ProjectionRenderBudget.snapshotWidthPoints(captureWidth: 1180, preferredMaxWidth: 960,
+                                                                  scale: 1.0), 960, accuracy: 0.0001)
+        XCTAssertEqual(ProjectionRenderBudget.snapshotWidthPoints(captureWidth: 1180, preferredMaxWidth: 960,
+                                                                  scale: 0.6), 576, accuracy: 0.0001)
+        XCTAssertEqual(ProjectionRenderBudget.snapshotWidthPoints(captureWidth: 1180, preferredMaxWidth: 640,
+                                                                  scale: 0.6), ProjectionRenderBudget.minSnapshotWidthPoints,
+                       accuracy: 0.0001)
+        XCTAssertEqual(ProjectionRenderBudget.snapshotWidthPoints(captureWidth: 400, preferredMaxWidth: 960,
+                                                                  scale: 1.0), 400, accuracy: 0.0001)
+
+        // 4. Forced refreshes (scroll settle, ink commit) respect the render-server floor but stay queued.
+        XCTAssertFalse(ProjectionCaptureBackpressure.canStartCapture(
+            isCapturing: false, inFlightElapsed: 0, now: 10, nextAllowedCaptureAt: 0,
+            sourceMinInterval: 0.24, sinceLastDispatch: 0.1, shouldDefer: false, force: true,
+            forcedMinInterval: 0.24
+        ))
+        XCTAssertTrue(ProjectionCaptureBackpressure.canStartCapture(
+            isCapturing: false, inFlightElapsed: 0, now: 10, nextAllowedCaptureAt: 0,
+            sourceMinInterval: 0.24, sinceLastDispatch: 0.3, shouldDefer: false, force: true,
+            forcedMinInterval: 0.24
+        ))
+
+        // 5. Memory warning flips the center into a temporary low-resolution, backed-off state.
+        let suite = "projection-budget-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite) ?? .standard
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = PresentationCenter(defaults: defaults)
+        XCTAssertFalse(center.isUnderMemoryPressure)
+        center.handleMemoryWarning()
+        XCTAssertTrue(center.isUnderMemoryPressure)
+        XCTAssertLessThanOrEqual(center.preferredSnapshotMaxWidthPoints, 1280)
+    }
+
+    // MARK: 16. Live Portal Passthrough Projection (Zero-Snapshot HTML)
+
+    func testLivePortalPlacementDefaultsAndPersistence() {
+        // 1. The source sub-rect lands exactly on the host's top-left corner, scaled to the host width.
+        let placement = PresentationPortalLayout.placement(
+            sourceBounds: CGSize(width: 1180, height: 800),
+            sourceRect: CGRect(x: 0, y: 100, width: 1180, height: 664),
+            captureSize: CGSize(width: 1180, height: 664),
+            hostSize: CGSize(width: 1920, height: 1080)
+        )
+        let p = placement
+        XCTAssertNotNil(p)
+        let scale: CGFloat = 1920.0 / 1180.0
+        XCTAssertEqual(p?.scale ?? 0, scale, accuracy: 0.0001)
+        XCTAssertEqual(p?.bounds.size.width ?? 0, 1180, accuracy: 0.0001)
+        let originX = (p?.center.x ?? 0) - 1180 * scale / 2
+        let originY = (p?.center.y ?? 0) - 800 * scale / 2
+        XCTAssertEqual(originX, 0, accuracy: 0.001)
+        XCTAssertEqual(originY, -100 * scale, accuracy: 0.001)
+
+        // 2. Degenerate geometry never produces a placement.
+        XCTAssertNil(PresentationPortalLayout.placement(sourceBounds: .zero, sourceRect: .zero,
+                                                        captureSize: CGSize(width: 10, height: 10),
+                                                        hostSize: CGSize(width: 10, height: 10)))
+
+        // 3. Live passthrough defaults on, persists, and sources default to snapshot mode (nil portal).
+        let suite = "live-portal-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite) ?? .standard
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = PresentationCenter(defaults: defaults)
+        XCTAssertTrue(center.livePassthroughEnabled)
+        XCTAssertFalse(center.isPortalActive, "no external display connected -> portal inactive")
+        center.livePassthroughEnabled = false
+        XCTAssertFalse(PresentationCenter(defaults: defaults).livePassthroughEnabled)
+
+        final class SnapshotOnlySource: PresentationContentSource {
+            let presentationView = UIView(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+            func presentationViewportDidChange() {}
+            func capturePresentationFrame(completion: @escaping (UIImage?, CGSize) -> Void) {
+                completion(nil, .zero)
+            }
+        }
+        XCTAssertNil(SnapshotOnlySource().livePortalDescriptor())
+        XCTAssertNil(SnapshotOnlySource().livePortalAccessory())
+    }
 }

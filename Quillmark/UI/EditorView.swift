@@ -664,6 +664,15 @@ private struct PresentationPopover: View {
                 }
                 .pickerStyle(.segmented)
 
+                Toggle("网页实时直通投屏", isOn: $presentation.livePassthroughEnabled)
+                    .disabled(!presentation.isLivePassthroughSupported)
+                Text(presentation.isLivePassthroughSupported
+                     ? "开启后，互动网页由系统直接合成到大屏（不再截图），3D 动画、滚动与放大实时同步且几乎不占性能。若大屏出现白屏或画面错位，请关闭此项改用截图兼容模式。"
+                     : "当前 iPadOS 不支持实时直通，已自动使用截图兼容模式。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
                 Toggle("大屏显示尺规（圆规 / 量角器）", isOn: $presentation.showGeometryToolsOnExternalDisplay)
                 Text("开启后，在 iPad 上使用圆规作图或量角器测角时，学生大屏会实时同步显示圆规臂、量角器刻度盘与数字角度读数（自动隐藏操作按钮）。")
                     .font(.caption)

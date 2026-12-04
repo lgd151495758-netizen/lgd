@@ -40,6 +40,9 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
     private var scrollSettleWork: DispatchWorkItem?
     private var webContentCrashCount: Int = 0
     private var lastWebContentCrashAt: CFAbsoluteTime = 0
+    /// Moving average of the synchronous render-server cost of one projection snapshot (seconds).
+    private var projectionCaptureCostAverage: TimeInterval = 0
+    private var lastLaidOutWebViewSize: CGSize = .zero
     private var webViewHeightConstraint: NSLayoutConstraint?
     private var presentationViewport = PresentationViewport(contentHeight: 0, extraBottomInset: 0, captureRect: .zero)
     private var captureOriginY: CGFloat = 0
@@ -456,6 +459,13 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
             applyGestureRules()
             applyZoomLimits()
         }
+        // Keep the live projection portal aligned after rotation / fill-mode height changes.
+        if webView.bounds.size != lastLaidOutWebViewSize {
+            lastLaidOutWebViewSize = webView.bounds.size
+            if isTabActive {
+                PresentationCenter.shared.requestFrameRefresh()
+            }
+        }
     }
 
     private func syncGeometryAidTarget() {
@@ -725,6 +735,7 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
     /// preserving the teacher's vertical reading position and ink.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         PresentationCenter.shared.cancelInFlightCapture()
+        projectionCaptureCostAverage = 0
         viewportRecordWork?.cancel()
         viewportRecordWork = nil
         let sv = webView.scrollView
@@ -2984,11 +2995,74 @@ extension WebEditorViewController: PresentationContentSource {
     }
     var minimumProjectionCaptureInterval: TimeInterval {
         let sv = webView.scrollView
-        return (sv.isDragging || sv.isDecelerating) ? 0.125 : 0.08
+        let base: TimeInterval = (sv.isDragging || sv.isDecelerating) ? 0.125 : 0.08
+        return max(base, ProjectionRenderBudget.minimumInterval(averageCaptureDuration: projectionCaptureCostAverage))
+    }
+    var minimumForcedProjectionCaptureInterval: TimeInterval {
+        ProjectionRenderBudget.minimumInterval(averageCaptureDuration: projectionCaptureCostAverage)
+    }
+
+    private func recordProjectionCaptureCost(_ duration: TimeInterval) {
+        projectionCaptureCostAverage = ProjectionRenderBudget.updatedAverage(projectionCaptureCostAverage,
+                                                                             sample: duration)
+    }
+
+    /// Snapshot width (points) sized to the external display, reduced while scrolling, on expensive
+    /// zoom levels, or under memory pressure; the settle refresh restores full sharpness.
+    private func projectionSnapshotWidth(forCaptureWidth width: CGFloat) -> Double {
+        let center = PresentationCenter.shared
+        let sv = webView.scrollView
+        let scale = ProjectionRenderBudget.snapshotWidthScale(
+            averageCaptureDuration: projectionCaptureCostAverage,
+            isMoving: sv.isDragging || sv.isDecelerating,
+            memoryPressure: center.isUnderMemoryPressure
+        )
+        return ProjectionRenderBudget.snapshotWidthPoints(
+            captureWidth: Double(width),
+            preferredMaxWidth: center.preferredSnapshotMaxWidthPoints,
+            scale: scale
+        )
     }
 
     func presentationViewportDidChange() {
         updatePresentationViewport(focusY: nil)
+    }
+
+    /// Region of the content view currently projected (falls back to the whole view).
+    private func currentProjectionCaptureRect() -> CGRect {
+        let target = presentationViewport.captureRect
+        if target.width > 0, target.height > 0 { return target }
+        return view.bounds
+    }
+
+    func livePortalDescriptor() -> PresentationPortalDescriptor? {
+        guard isTabActive, !view.isHidden, webView.window != nil else { return nil }
+        // The full-screen math whiteboard is a pure native canvas: keep its cheap vector render path.
+        if session.isScratchpadOpen && session.scratchpadSplitMode == .full { return nil }
+        let captureRect = currentProjectionCaptureRect()
+        guard captureRect.width > 0, captureRect.height > 0,
+              webView.bounds.width > 0, webView.bounds.height > 0 else { return nil }
+        // Only the WKWebView itself is mirrored (HTML + DOM-anchored ink). iPad-only native chrome
+        // (selection handles, lasso frames, compass controls, sticky-note header) lives in sibling
+        // views/layers and therefore never reaches the projector; live ink/laser use the vector overlay.
+        return PresentationPortalDescriptor(
+            sourceView: webView,
+            sourceRect: view.convert(captureRect, to: webView),
+            captureSize: captureRect.size
+        )
+    }
+
+    func livePortalAccessory() -> PresentationPortalAccessory? {
+        guard session.isScratchpadOpen, session.scratchpadSplitMode == .floating else { return nil }
+        let captureRect = currentProjectionCaptureRect()
+        let canvasFrame = stickyCanvasFrameInView()
+        guard canvasFrame.width > 0, canvasFrame.height > 0 else { return nil }
+        let stickyImage = scratchpadPanel.canvas.renderCleanImage(size: canvasFrame.size)
+        let cardScale = min(max(UIScreen.main.scale, 1), 2)
+        let card = floatingCardCache.cardImage(content: stickyImage, cardSize: canvasFrame.size, scale: cardScale)
+        let margin = ProjectedFloatingCardCache.margin
+        let cardRect = canvasFrame.offsetBy(dx: 0, dy: -captureRect.minY)
+        return PresentationPortalAccessory(image: card, frame: cardRect.insetBy(dx: -margin, dy: -margin))
     }
 
     func capturePresentationFrame(completion: @escaping (UIImage?, CGSize) -> Void) {
@@ -3042,8 +3116,7 @@ extension WebEditorViewController: PresentationContentSource {
             }
             let config = WKSnapshotConfiguration()
             config.rect = htmlCapture
-            let maxWidth = PresentationCenter.shared.preferredSnapshotMaxWidthPoints
-            config.snapshotWidth = NSNumber(value: min(Double(htmlCapture.width), maxWidth))
+            config.snapshotWidth = NSNumber(value: projectionSnapshotWidth(forCaptureWidth: htmlCapture.width))
             config.afterScreenUpdates = false
             // Composite at the external display's needed resolution (not a fixed 2x) and reuse the
             // pre-rendered shadowed card (rasterized once at the previous 2x look) instead of blurring per frame.
@@ -3053,7 +3126,9 @@ extension WebEditorViewController: PresentationContentSource {
             )
             let cardScale = min(max(UIScreen.main.scale, 1), 2)
             let cardCache = floatingCardCache
-            webView.takeSnapshot(with: config) { htmlImage, _ in
+            let snapshotStartedAt = CFAbsoluteTimeGetCurrent()
+            webView.takeSnapshot(with: config) { [weak self] htmlImage, _ in
+                self?.recordProjectionCaptureCost(CFAbsoluteTimeGetCurrent() - snapshotStartedAt)
                 let format = UIGraphicsImageRendererFormat()
                 format.scale = outputScale
                 format.opaque = true
@@ -3086,10 +3161,11 @@ extension WebEditorViewController: PresentationContentSource {
         }
         let configuration = WKSnapshotConfiguration()
         configuration.rect = htmlCapture
-        let maxWidth = PresentationCenter.shared.preferredSnapshotMaxWidthPoints
-        configuration.snapshotWidth = NSNumber(value: min(Double(htmlCapture.width), maxWidth))
+        configuration.snapshotWidth = NSNumber(value: projectionSnapshotWidth(forCaptureWidth: htmlCapture.width))
         configuration.afterScreenUpdates = false
-        webView.takeSnapshot(with: configuration) { image, _ in
+        let snapshotStartedAt = CFAbsoluteTimeGetCurrent()
+        webView.takeSnapshot(with: configuration) { [weak self] image, _ in
+            self?.recordProjectionCaptureCost(CFAbsoluteTimeGetCurrent() - snapshotStartedAt)
             completion(image, htmlCapture.size)
         }
     }

@@ -11,6 +11,13 @@ protocol PresentationContentSource: AnyObject {
     var shouldDeferProjectionCapture: Bool { get }
     /// Minimum interval (seconds) between consecutive captures for this source (`0` uses loop default).
     var minimumProjectionCaptureInterval: TimeInterval { get }
+    /// Hard floor (seconds) between captures that even forced refreshes must respect, derived from the
+    /// measured render cost of this source (`0` = forced refreshes are never delayed).
+    var minimumForcedProjectionCaptureInterval: TimeInterval { get }
+    /// Live zero-copy portal projection of the current content, or `nil` to use snapshot capture.
+    func livePortalDescriptor() -> PresentationPortalDescriptor?
+    /// Native chrome-free accessory composited above the portal (e.g. floating sticky-note card).
+    func livePortalAccessory() -> PresentationPortalAccessory?
     /// Called when the external display connects, disconnects, resizes, or changes fill mode.
     func presentationViewportDidChange()
     /// Captures the visible document content asynchronously on the main thread.
@@ -21,6 +28,9 @@ extension PresentationContentSource {
     var prefersContinuousProjectionRefresh: Bool { false }
     var shouldDeferProjectionCapture: Bool { false }
     var minimumProjectionCaptureInterval: TimeInterval { 0 }
+    var minimumForcedProjectionCaptureInterval: TimeInterval { 0 }
+    func livePortalDescriptor() -> PresentationPortalDescriptor? { nil }
+    func livePortalAccessory() -> PresentationPortalAccessory? { nil }
 }
 
 /// Adaptive backpressure for external-display frame captures so slow `WKWebView.takeSnapshot`
@@ -45,7 +55,8 @@ enum ProjectionCaptureBackpressure {
                                 sourceMinInterval: TimeInterval,
                                 sinceLastDispatch: TimeInterval,
                                 shouldDefer: Bool,
-                                force: Bool) -> Bool {
+                                force: Bool,
+                                forcedMinInterval: TimeInterval = 0) -> Bool {
         if shouldDefer {
             return false
         }
@@ -59,8 +70,70 @@ enum ProjectionCaptureBackpressure {
             if sourceMinInterval > 0 && sinceLastDispatch < sourceMinInterval {
                 return false
             }
+        } else if forcedMinInterval > 0 && sinceLastDispatch < forcedMinInterval {
+            // Forced refreshes stay queued (`needsFrameCapture`) and fire on the first tick the
+            // render-server budget allows, so no frame is lost, only coalesced.
+            return false
         }
         return true
+    }
+}
+
+/// Render-server duty-cycle budget for live HTML projection.
+///
+/// On iPadOS, `WKWebView.takeSnapshot` for an on-screen web view is a *synchronous* re-render of the
+/// whole WebKit layer tree inside the system render server (backboardd), on the main thread. That same
+/// render server composites the iPad panel and produces every AirPlay / HDMI output frame. On large,
+/// deeply zoomed HTML (Base64 images, KaTeX, SVG/3D canvases) one snapshot can cost 40–150 ms; firing
+/// them at 12–24 fps saturates the render server, starves the AirPlay encoder and the TV receiver tears
+/// the mirroring session down. GoodNotes never screenshots its own UI for projection, which is why it
+/// never hits this. This budget caps snapshots to a bounded fraction of wall time (adaptive to measured
+/// cost) and shrinks their pixel size while the page is moving, expensive, or under memory pressure.
+enum ProjectionRenderBudget {
+    /// Maximum fraction of wall time synchronous snapshots may occupy.
+    static let maxDutyCycle: Double = 0.25
+    /// Slowest steady-state capture interval (expensive pages still refresh at least ~1 fps).
+    static let maxIntervalSeconds: TimeInterval = 1.0
+    static let heavyCaptureSeconds: TimeInterval = 0.045
+    static let veryHeavyCaptureSeconds: TimeInterval = 0.09
+    /// AirPlay mirroring streams at 1080p anyway; rendering wider snapshots only burns GPU and memory.
+    static let maxProjectionPixelWidth: Double = 1920
+    static let minSnapshotWidthPoints: Double = 480
+
+    /// Fast-attack / slow-decay moving average of capture cost so a sudden expensive zoom level is
+    /// throttled within one or two frames, while one cheap frame does not immediately unthrottle.
+    static func updatedAverage(_ previous: TimeInterval, sample: TimeInterval) -> TimeInterval {
+        let s = max(0, sample)
+        guard previous > 0 else { return s }
+        let alpha = s > previous ? 0.6 : 0.2
+        return previous + (s - previous) * alpha
+    }
+
+    /// Minimum spacing between captures so `averageCaptureDuration / interval <= maxDutyCycle`.
+    static func minimumInterval(averageCaptureDuration avg: TimeInterval) -> TimeInterval {
+        guard avg > 0 else { return 0 }
+        return min(avg / maxDutyCycle, maxIntervalSeconds)
+    }
+
+    /// Fraction of the preferred snapshot width to render (sharp at rest, lighter while moving/heavy).
+    static func snapshotWidthScale(averageCaptureDuration avg: TimeInterval,
+                                   isMoving: Bool,
+                                   memoryPressure: Bool) -> Double {
+        var scale = 1.0
+        if avg >= veryHeavyCaptureSeconds {
+            scale = 0.6
+        } else if avg >= heavyCaptureSeconds {
+            scale = 0.75
+        }
+        if isMoving { scale = min(scale, 0.67) }
+        if memoryPressure { scale = min(scale, 0.6) }
+        return scale
+    }
+
+    static func snapshotWidthPoints(captureWidth: Double, preferredMaxWidth: Double, scale: Double) -> Double {
+        guard captureWidth > 0 else { return 0 }
+        let target = max(minSnapshotWidthPoints, preferredMaxWidth * max(0.1, min(scale, 1.0)))
+        return min(captureWidth, target)
     }
 }
 
@@ -320,6 +393,7 @@ final class PresentationCenter: ObservableObject {
         didSet {
             defaults.set(contentOnly, forKey: Self.contentOnlyKey)
             notifyViewportChanged()
+            updatePortalState(refreshAccessory: true)
             updateOverlayVisibility()
             requestFrameRefresh()
         }
@@ -342,12 +416,33 @@ final class PresentationCenter: ObservableObject {
             if isFrozen {
                 displayLink?.isPaused = true
                 presenter?.updateLiveOverlay(.empty)
+                if isPortalActive {
+                    // The portal is live by nature: replace it with one still frame before freezing.
+                    freezePortalFrame(attempt: 0)
+                }
             } else {
+                updatePortalState(refreshAccessory: true)
                 updateOverlayVisibility()
                 requestFrameRefresh()
             }
         }
     }
+
+    /// On (default): interactive HTML is composited onto the external display by the system render
+    /// server through a live portal (no screenshots). Off: budgeted snapshot projection (compatibility).
+    @Published var livePassthroughEnabled: Bool {
+        didSet {
+            defaults.set(livePassthroughEnabled, forKey: Self.livePassthroughKey)
+            updatePortalState(refreshAccessory: true)
+            requestFrameRefresh()
+        }
+    }
+
+    /// Whether this iPadOS exposes the portal mechanism required for live passthrough.
+    var isLivePassthroughSupported: Bool { LivePortalBridge.isAvailable }
+
+    /// `true` while the external display shows the live portal instead of snapshots.
+    private(set) var isPortalActive = false
 
     /// On: pauses static PDF background screenshots when idle (0 fps) and steps idle HTML capture
     /// down to 6 fps to dramatically reduce heat and battery drain on iPad Air 4.
@@ -373,6 +468,7 @@ final class PresentationCenter: ObservableObject {
     private static let fillModeKey = "presentation.fillMode.v2"
     private static let smartPowerSavingKey = "presentation.smartPowerSaving.v1"
     private static let showGeometryToolsKey = "presentation.showGeometryTools.v1"
+    private static let livePassthroughKey = "presentation.livePassthrough.v1"
 
     private let defaults: UserDefaults
     private var externalWindow: UIWindow?
@@ -395,6 +491,7 @@ final class PresentationCenter: ObservableObject {
     private var isCapturingFrame = false
     private var captureStartedAt: CFAbsoluteTime = 0
     private var captureRequestToken: UInt64 = 0
+    private var memoryPressureUntil: CFAbsoluteTime = 0
     private var observers: [NSObjectProtocol] = []
     private var isObserving = false
 
@@ -403,6 +500,7 @@ final class PresentationCenter: ObservableObject {
         contentOnly = defaults.object(forKey: Self.contentOnlyKey) as? Bool ?? true
         smartPowerSaving = defaults.object(forKey: Self.smartPowerSavingKey) as? Bool ?? true
         showGeometryToolsOnExternalDisplay = defaults.object(forKey: Self.showGeometryToolsKey) as? Bool ?? true
+        livePassthroughEnabled = defaults.object(forKey: Self.livePassthroughKey) as? Bool ?? true
         if let raw = defaults.string(forKey: Self.fillModeKey), let saved = PresentationFillMode(rawValue: raw) {
             fillMode = saved
         } else {
@@ -438,9 +536,22 @@ final class PresentationCenter: ObservableObject {
     /// at the external monitor's resolution without oversampling.
     var preferredSnapshotMaxWidthPoints: Double {
         guard let screen = externalScreen else { return 960 }
-        let extPixelWidth = Double(screen.bounds.width * screen.scale)
+        let extPixelWidth = min(Double(screen.bounds.width * screen.scale), ProjectionRenderBudget.maxProjectionPixelWidth)
         let mainScale = Double(max(UIScreen.main.scale, 1))
         return min(max(extPixelWidth / mainScale, 640), 1280)
+    }
+
+    /// `true` for a few seconds after a system memory warning; sources render lighter snapshots meanwhile.
+    var isUnderMemoryPressure: Bool {
+        CFAbsoluteTimeGetCurrent() < memoryPressureUntil
+    }
+
+    /// Backs off projection capture after a memory warning so the AirPlay encoder and WebKit keep
+    /// headroom instead of the system tearing down the mirroring session or the WebContent process.
+    func handleMemoryWarning() {
+        let now = CFAbsoluteTimeGetCurrent()
+        memoryPressureUntil = now + 8.0
+        nextAllowedCaptureAt = max(nextAllowedCaptureAt, now + 0.6)
     }
 
     /// Optimal backing scale factor for PDF projection capture matching the external display's actual
@@ -478,6 +589,11 @@ final class PresentationCenter: ObservableObject {
             }
             observers.append(token)
         }
+        let memoryToken = center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification,
+                                             object: nil, queue: .main) { [weak self] _ in
+            self?.handleMemoryWarning()
+        }
+        observers.append(memoryToken)
         scanDisplays()
     }
 
@@ -606,6 +722,7 @@ final class PresentationCenter: ObservableObject {
         externalScene = nil
         externalScreen = nil
         presenter = nil
+        isPortalActive = false
         attachmentKind = .none
         cancelInFlightCapture()
         isExternalDisplayConnected = false
@@ -623,6 +740,7 @@ final class PresentationCenter: ObservableObject {
         cancelInFlightCapture()
         scanDisplays()
         source.presentationViewportDidChange()
+        updatePortalState(refreshAccessory: true)
         updateOverlayVisibility()
         if !isFrozen {
             presenter?.setStandbyVisible(false)
@@ -639,6 +757,7 @@ final class PresentationCenter: ObservableObject {
         // CRITICAL: Never auto-unfreeze when returning to the Library! Teachers freeze the big
         // screen specifically so they can return to the Library to open answer keys or switch files.
         guard !isFrozen else { return }
+        updatePortalState()
         if contentOnly {
             // Never leak the Library grid or private document titles onto the projector in content-only mode.
             presenter?.setStandbyVisible(true)
@@ -694,6 +813,70 @@ final class PresentationCenter: ObservableObject {
 
     private func notifyViewportChanged() {
         contentSource?.presentationViewportDidChange()
+        updatePortalState()
+    }
+
+    // MARK: Live Portal Passthrough
+
+    /// Shows, re-targets, re-positions or tears down the live portal. Returns `true` while the portal
+    /// is driving the external display (snapshot capture is then skipped entirely).
+    @discardableResult
+    private func updatePortalState(refreshAccessory: Bool = false) -> Bool {
+        // While frozen the still frame owns the screen; the freeze flow tears the portal down itself.
+        if isFrozen { return false }
+        guard let presenter else {
+            isPortalActive = false
+            return false
+        }
+        guard livePassthroughEnabled, isShowingContentOnly,
+              let source = contentSource,
+              let descriptor = source.livePortalDescriptor(),
+              presenter.showPortal(descriptor) else {
+            if isPortalActive {
+                isPortalActive = false
+                presenter.hidePortal()
+                // Repaint immediately through the snapshot path.
+                requestFrameRefresh()
+            }
+            return false
+        }
+        let becameActive = !isPortalActive
+        if becameActive {
+            isPortalActive = true
+            cancelInFlightCapture()
+            presenter.setStandbyVisible(false)
+        }
+        if refreshAccessory || becameActive {
+            presenter.setPortalAccessory(source.livePortalAccessory())
+        }
+        return true
+    }
+
+    private func freezePortalFrame(attempt: Int) {
+        guard isFrozen, isPortalActive, presenter != nil else { return }
+        guard let source = contentSource else {
+            finishPortalFreeze()
+            return
+        }
+        source.capturePresentationFrame { [weak self] image, size in
+            guard let self, self.isFrozen, self.isPortalActive else { return }
+            if let image, size.width > 0, size.height > 0 {
+                self.presenter?.show(image: image, sourceSize: size)
+                self.finishPortalFreeze()
+            } else if attempt < 12 {
+                // e.g. mid-pinch: WebKit snapshots are deferred, retry shortly.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                    self?.freezePortalFrame(attempt: attempt + 1)
+                }
+            } else {
+                self.finishPortalFreeze()
+            }
+        }
+    }
+
+    private func finishPortalFreeze() {
+        isPortalActive = false
+        presenter?.hidePortal()
     }
 
     private func updateOverlayVisibility() {
@@ -768,7 +951,9 @@ final class PresentationCenter: ObservableObject {
             isFrozen: isFrozen,
             smartPowerSaving: smartPowerSaving,
             isShowingContentOnly: isShowingContentOnly,
-            prefersContinuous: contentSource?.prefersContinuousProjectionRefresh ?? false,
+            // The portal animates by itself in the render server, so the loop only needs to track
+            // geometry changes and can idle like a static PDF.
+            prefersContinuous: (contentSource?.prefersContinuousProjectionRefresh ?? false) && !isPortalActive,
             secondsSinceActivity: max(0, now - lastActivityAt)
         )
         if decision.mode != currentLoopMode && !forceNeeded {
@@ -794,8 +979,16 @@ final class PresentationCenter: ObservableObject {
     private func captureNextFrame(force: Bool = false) {
         guard let presenter, !isFrozen else { return }
         let now = CFAbsoluteTimeGetCurrent()
+        if contentOnly, let source = contentSource, source.presentationView.window != nil,
+           updatePortalState(refreshAccessory: force) {
+            // Live portal: zero snapshots, only cheap geometry / accessory updates.
+            presenter.setStandbyVisible(false)
+            lastCaptureDispatchedAt = now
+            return
+        }
         let shouldDefer = contentSource?.shouldDeferProjectionCapture ?? false
         let sourceMinInterval = contentSource?.minimumProjectionCaptureInterval ?? 0
+        let forcedMinInterval = contentSource?.minimumForcedProjectionCaptureInterval ?? 0
         let canStart = ProjectionCaptureBackpressure.canStartCapture(
             isCapturing: isCapturingFrame,
             inFlightElapsed: max(0, now - captureStartedAt),
@@ -804,7 +997,8 @@ final class PresentationCenter: ObservableObject {
             sourceMinInterval: sourceMinInterval,
             sinceLastDispatch: max(0, now - lastCaptureDispatchedAt),
             shouldDefer: shouldDefer,
-            force: force
+            force: force,
+            forcedMinInterval: forcedMinInterval
         )
         if !canStart {
             if force {
@@ -922,6 +1116,16 @@ final class PresentationViewController: UIViewController {
     var onBoundsChanged: (() -> Void)?
 
     private let imageView = UIImageView()
+    /// Hosts the live render-server portal (and its native accessory) in the same frame as `imageView`.
+    private let portalHost = UIView()
+    private var portalView: UIView?
+    private weak var portalSource: UIView?
+    private var portalSourceRect: CGRect = .zero
+    private var portalCaptureSize: CGSize = .zero
+    private var portalSourceBoundsSize: CGSize = .zero
+    private var lastPortalPlacement: PresentationPortalLayout.Placement?
+    private let portalAccessoryView = UIImageView()
+    private var portalAccessoryFrame: CGRect = .zero
     private let overlayContainer = CALayer()
     private let geometryOverlayView = ProjectedGeometryOverlayView()
     private let standbyView = UIView()
@@ -951,6 +1155,16 @@ final class PresentationViewController: UIViewController {
         imageView.backgroundColor = .white
         imageView.isHidden = true
         view.addSubview(imageView)
+
+        // Inserted before `overlayContainer` so live ink, laser and geometry aids stay on top of the portal.
+        portalHost.backgroundColor = .white
+        portalHost.clipsToBounds = true
+        portalHost.isUserInteractionEnabled = false
+        portalHost.isHidden = true
+        view.addSubview(portalHost)
+        portalAccessoryView.contentMode = .scaleToFill
+        portalAccessoryView.isHidden = true
+        portalHost.addSubview(portalAccessoryView)
 
         overlayContainer.masksToBounds = true
         view.layer.addSublayer(overlayContainer)
@@ -1058,12 +1272,96 @@ final class PresentationViewController: UIViewController {
         applyOverlay()
     }
 
+    var isPortalVisible: Bool { portalView != nil && !portalHost.isHidden }
+
+    /// Shows (or re-targets / re-positions) the live portal. Returns `false` when the OS cannot create one.
+    func showPortal(_ descriptor: PresentationPortalDescriptor) -> Bool {
+        if portalView == nil || portalSource !== descriptor.sourceView {
+            portalView?.removeFromSuperview()
+            portalView = nil
+            guard let portal = LivePortalBridge.makePortal(source: descriptor.sourceView) else {
+                hidePortal()
+                return false
+            }
+            portalHost.insertSubview(portal, at: 0)
+            portalView = portal
+            portalSource = descriptor.sourceView
+            lastPortalPlacement = nil
+        }
+        portalSourceRect = descriptor.sourceRect
+        portalCaptureSize = descriptor.captureSize
+        portalSourceBoundsSize = descriptor.sourceView.bounds.size
+        let sizeChanged = sourceSize != descriptor.captureSize
+        sourceSize = descriptor.captureSize
+        if portalHost.isHidden {
+            portalHost.isHidden = false
+            imageView.isHidden = true
+        }
+        if sizeChanged {
+            updateContentGeometry()
+        } else {
+            layoutPortal()
+        }
+        return true
+    }
+
+    func setPortalAccessory(_ accessory: PresentationPortalAccessory?) {
+        if let accessory {
+            portalAccessoryView.image = accessory.image
+            portalAccessoryFrame = accessory.frame
+            portalAccessoryView.isHidden = false
+        } else {
+            portalAccessoryView.image = nil
+            portalAccessoryFrame = .zero
+            portalAccessoryView.isHidden = true
+        }
+        layoutPortal()
+    }
+
+    func hidePortal() {
+        portalView?.removeFromSuperview()
+        portalView = nil
+        portalSource = nil
+        lastPortalPlacement = nil
+        portalAccessoryView.image = nil
+        portalAccessoryView.isHidden = true
+        portalHost.isHidden = true
+    }
+
+    private func layoutPortal() {
+        guard let portal = portalView, !portalHost.isHidden,
+              let placement = PresentationPortalLayout.placement(
+                  sourceBounds: portalSourceBoundsSize,
+                  sourceRect: portalSourceRect,
+                  captureSize: portalCaptureSize,
+                  hostSize: portalHost.bounds.size
+              ) else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if placement != lastPortalPlacement {
+            portal.transform = .identity
+            portal.bounds = placement.bounds
+            portal.center = placement.center
+            portal.transform = CGAffineTransform(scaleX: placement.scale, y: placement.scale)
+            lastPortalPlacement = placement
+        }
+        if !portalAccessoryView.isHidden {
+            let s = placement.scale
+            portalAccessoryView.frame = CGRect(x: portalAccessoryFrame.minX * s,
+                                               y: portalAccessoryFrame.minY * s,
+                                               width: portalAccessoryFrame.width * s,
+                                               height: portalAccessoryFrame.height * s)
+        }
+        CATransaction.commit()
+    }
+
     private func updateContentGeometry() {
         let target = PresentationLayout.frame(for: sourceSize, in: view.bounds, mode: fillMode)
         guard target.width > 0, target.height > 0 else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         imageView.frame = target
+        portalHost.frame = target
         overlayContainer.frame = target
         geometryOverlayView.frame = target
         pendingFillContainer.frame = overlayContainer.bounds
@@ -1077,6 +1375,7 @@ final class PresentationViewController: UIViewController {
         laserGlowLayer.frame = overlayContainer.bounds
         laserCoreLayer.frame = overlayContainer.bounds
         CATransaction.commit()
+        layoutPortal()
         applyOverlay()
     }
 
