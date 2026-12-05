@@ -664,28 +664,6 @@ private struct PresentationPopover: View {
                 }
                 .pickerStyle(.segmented)
 
-                Toggle("网页实时直通投屏（实验）", isOn: $presentation.livePassthroughEnabled)
-                    .disabled(!presentation.isLivePassthroughSupported)
-                Text(presentation.isLivePassthroughSupported
-                     ? "实验功能：开启后互动网页由系统直接合成到大屏（不再截图）。若大屏白屏，请用下方「诊断源」依次切换并记录大屏画面，然后关闭此项。"
-                     : "当前 iPadOS 不支持实时直通，已自动使用截图兼容模式。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if presentation.livePassthroughEnabled {
-                    Picker("诊断源", selection: $presentation.portalDiagnostic) {
-                        ForEach(LivePortalDiagnostic.allCases) { item in
-                            Text(item.displayName).tag(item)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    Text("状态：\(presentation.portalStatus)")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
                 Toggle("大屏显示尺规（圆规 / 量角器）", isOn: $presentation.showGeometryToolsOnExternalDisplay)
                 Text("开启后，在 iPad 上使用圆规作图或量角器测角时，学生大屏会实时同步显示圆规臂、量角器刻度盘与数字角度读数（自动隐藏操作按钮）。")
                     .font(.caption)

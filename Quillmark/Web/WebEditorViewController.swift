@@ -42,8 +42,6 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
     private var lastWebContentCrashAt: CFAbsoluteTime = 0
     /// Moving average of the synchronous render-server cost of one projection snapshot (seconds).
     private var projectionCaptureCostAverage: TimeInterval = 0
-    private var lastLaidOutWebViewSize: CGSize = .zero
-    private var portalDiagnosticPanel: PortalDiagnosticPanel?
     private var webViewHeightConstraint: NSLayoutConstraint?
     private var presentationViewport = PresentationViewport(contentHeight: 0, extraBottomInset: 0, captureRect: .zero)
     private var captureOriginY: CGFloat = 0
@@ -428,14 +426,6 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
             }
             .store(in: &cancellables)
 
-        PresentationCenter.shared.$portalDiagnostic
-            .combineLatest(PresentationCenter.shared.$livePassthroughEnabled)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _, _ in
-                self?.syncPortalDiagnosticPanel()
-            }
-            .store(in: &cancellables)
-
         applyZoomLimits()
         loadDocument()
     }
@@ -467,13 +457,6 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
         if !sv.isZooming && !sv.isDragging {
             applyGestureRules()
             applyZoomLimits()
-        }
-        // Keep the live projection portal aligned after rotation / fill-mode height changes.
-        if webView.bounds.size != lastLaidOutWebViewSize {
-            lastLaidOutWebViewSize = webView.bounds.size
-            if isTabActive {
-                PresentationCenter.shared.requestFrameRefresh()
-            }
         }
     }
 
@@ -553,7 +536,6 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
             scrollSettleWork = nil
             scratchpadPanel.canvas.deactivate()
             scratchpadLiveOverlay = nil
-            syncPortalDiagnosticPanel()
             if releasePresentation {
                 PresentationCenter.shared.clearContentSource(self)
             }
@@ -3036,94 +3018,6 @@ extension WebEditorViewController: PresentationContentSource {
 
     func presentationViewportDidChange() {
         updatePresentationViewport(focusY: nil)
-    }
-
-    /// Region of the content view currently projected (falls back to the whole view).
-    private func currentProjectionCaptureRect() -> CGRect {
-        let target = presentationViewport.captureRect
-        if target.width > 0, target.height > 0 { return target }
-        return view.bounds
-    }
-
-    func livePortalDescriptor() -> PresentationPortalDescriptor? {
-        guard isTabActive, !view.isHidden, webView.window != nil else { return nil }
-        // The full-screen math whiteboard is a pure native canvas: keep its cheap vector render path.
-        if session.isScratchpadOpen && session.scratchpadSplitMode == .full { return nil }
-        let captureRect = currentProjectionCaptureRect()
-        guard captureRect.width > 0, captureRect.height > 0,
-              webView.bounds.width > 0, webView.bounds.height > 0 else { return nil }
-        syncPortalDiagnosticPanel()
-        switch PresentationCenter.shared.portalDiagnostic {
-        case .off:
-            break
-        case .editor:
-            return PresentationPortalDescriptor(sourceView: view, sourceRect: captureRect,
-                                                captureSize: captureRect.size)
-        case .testPattern:
-            guard let block = portalDiagnosticPanel?.testBlock,
-                  block.bounds.width > 0, block.bounds.height > 0 else { return nil }
-            return PresentationPortalDescriptor(sourceView: block, sourceRect: block.bounds,
-                                                captureSize: block.bounds.size)
-        }
-        // Only the WKWebView itself is mirrored (HTML + DOM-anchored ink). iPad-only native chrome
-        // (selection handles, lasso frames, compass controls, sticky-note header) lives in sibling
-        // views/layers and therefore never reaches the projector; live ink/laser use the vector overlay.
-        return PresentationPortalDescriptor(
-            sourceView: webView,
-            sourceRect: view.convert(captureRect, to: webView),
-            captureSize: captureRect.size
-        )
-    }
-
-    /// Shows the on-iPad portal diagnostic card while a diagnostic source is selected.
-    private func syncPortalDiagnosticPanel() {
-        let center = PresentationCenter.shared
-        let show = isTabActive && center.livePassthroughEnabled && center.portalDiagnostic != .off
-        guard show else {
-            if let panel = portalDiagnosticPanel, !panel.isHidden {
-                panel.stop()
-                panel.setLocalSource(nil)
-                panel.isHidden = true
-            }
-            return
-        }
-        let panel: PortalDiagnosticPanel
-        if let existing = portalDiagnosticPanel {
-            panel = existing
-        } else {
-            panel = PortalDiagnosticPanel(frame: .zero)
-            view.addSubview(panel)
-            portalDiagnosticPanel = panel
-        }
-        let size = CGSize(width: 320, height: 160)
-        let visible = view.bounds.height - presentationViewport.extraBottomInset
-        let frame = CGRect(x: max(0, view.bounds.width - size.width - 16),
-                           y: max(0, min(visible, view.bounds.height) - size.height - 16),
-                           width: size.width, height: size.height)
-        if panel.frame != frame {
-            panel.frame = frame
-            panel.layoutIfNeeded()
-        }
-        if panel.isHidden {
-            panel.isHidden = false
-            view.bringSubviewToFront(panel)
-        }
-        panel.start()
-        panel.setLocalSource(webView)
-    }
-
-    func livePortalAccessory() -> PresentationPortalAccessory? {
-        guard PresentationCenter.shared.portalDiagnostic == .off else { return nil }
-        guard session.isScratchpadOpen, session.scratchpadSplitMode == .floating else { return nil }
-        let captureRect = currentProjectionCaptureRect()
-        let canvasFrame = stickyCanvasFrameInView()
-        guard canvasFrame.width > 0, canvasFrame.height > 0 else { return nil }
-        let stickyImage = scratchpadPanel.canvas.renderCleanImage(size: canvasFrame.size)
-        let cardScale = min(max(UIScreen.main.scale, 1), 2)
-        let card = floatingCardCache.cardImage(content: stickyImage, cardSize: canvasFrame.size, scale: cardScale)
-        let margin = ProjectedFloatingCardCache.margin
-        let cardRect = canvasFrame.offsetBy(dx: 0, dy: -captureRect.minY)
-        return PresentationPortalAccessory(image: card, frame: cardRect.insetBy(dx: -margin, dy: -margin))
     }
 
     func capturePresentationFrame(completion: @escaping (UIImage?, CGSize) -> Void) {

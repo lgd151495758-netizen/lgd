@@ -31,8 +31,7 @@ final class ProjectedFloatingCardCache {
         cachedImage = nil
     }
 
-    /// The cached transparent card image; its paper area is inset by `margin` on every side.
-    func cardImage(content: UIImage, cardSize: CGSize, scale: CGFloat) -> UIImage {
+    private func cardImage(content: UIImage, cardSize: CGSize, scale: CGFloat) -> UIImage {
         if let cachedImage, let cachedContent, cachedContent === content,
            cachedSize == cardSize, cachedScale == scale {
             return cachedImage
