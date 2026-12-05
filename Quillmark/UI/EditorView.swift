@@ -680,7 +680,7 @@ private struct PresentationPopover: View {
             }
 
             Toggle("智能节能投屏", isOn: $presentation.smartPowerSaving)
-            Text("开启后，PDF 静止时暂停后台截屏、互动网页空闲自动降频（60fps 笔迹与激光笔实时同步不受影响），可显著降低长时间上课的机身发热与耗电。")
+            Text("开启后，PDF 与静止网页均自动暂停后台截屏（0fps，仅在翻页、展开解析或播放 3D 动画时按需刷新），缩放拖动采用 GPU 实时变换预览，60fps 笔迹与激光笔同步不受影响，可大幅降低发热并防止大网页放大投屏断连。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

@@ -1,3 +1,4 @@
+import Combine
 import UIKit
 
 /// Common lifecycle contract for document editors hosted inside `TabDeckViewController`.
@@ -19,6 +20,11 @@ protocol DocumentTabViewController: UIViewController {
 final class TabDeckViewController: UIViewController {
     /// Maximum simultaneous heavy editor view controllers kept live in RAM.
     var maxLiveControllers: Int = 4
+    /// Tighter live tab cap while an external AirPlay/HDMI display is connected so background
+    /// `WebContent` processes do not push 4 GB iPads into Jetsam and drop AirPlay mirroring.
+    var maxLiveControllersDuringProjection: Int = 1
+    /// Test seam allowing unit tests to simulate an active external display deterministically.
+    var isExternalDisplayActiveOverride: Bool?
 
     private var controllers: [UUID: DocumentTabViewController] = [:]
     /// Most recently used tab IDs (oldest at index 0, most recent at the end).
@@ -26,6 +32,7 @@ final class TabDeckViewController: UIViewController {
     private var currentActiveID: UUID?
     private var currentWorkspaceVisible: Bool = false
     private var memoryWarningObserver: NSObjectProtocol?
+    private var presentationObserver: AnyCancellable?
     /// IDs of open tabs whose editors were hibernated (LRU cap or memory warning). They are remounted
     /// only when activated again, never eagerly by the warm-up loop, so freed memory is not rebuilt.
     private var hibernatedIDs: Set<UUID> = []
@@ -40,6 +47,16 @@ final class TabDeckViewController: UIViewController {
     /// `true` while recovering from a recent memory warning.
     var isUnderMemoryPressure: Bool {
         ProcessInfo.processInfo.systemUptime < memoryPressureDeadline
+    }
+
+    var isExternalDisplayActive: Bool {
+        isExternalDisplayActiveOverride ?? PresentationCenter.shared.isExternalDisplayConnected
+    }
+
+    var effectiveMaxLiveControllers: Int {
+        if isUnderMemoryPressure { return 1 }
+        let base = max(1, maxLiveControllers)
+        return isExternalDisplayActive ? min(base, max(1, maxLiveControllersDuringProjection)) : base
     }
 
     deinit {
@@ -61,6 +78,16 @@ final class TabDeckViewController: UIViewController {
                 self?.handleMemoryWarning()
             }
         }
+        if presentationObserver == nil {
+            presentationObserver = PresentationCenter.shared.$isExternalDisplayConnected
+                .removeDuplicates()
+                .sink { [weak self] connected in
+                    guard let self, connected else { return }
+                    DispatchQueue.main.async { [weak self] in
+                        self?.handleExternalDisplayConnected()
+                    }
+                }
+        }
     }
 
     /// Drops every inactive editor and enters a cooldown so the next `sync()` does not immediately
@@ -68,6 +95,12 @@ final class TabDeckViewController: UIViewController {
     func handleMemoryWarning() {
         memoryPressureDeadline = ProcessInfo.processInfo.systemUptime + max(0, memoryPressureCooldown)
         hibernateInactiveTabs(keepingAtMost: 1)
+    }
+
+    /// Proactively hibernates background tabs when AirPlay/HDMI connects so background `WebContent`
+    /// processes free RAM before zoomed HTML projection ramps up.
+    func handleExternalDisplayConnected() {
+        hibernateInactiveTabs(keepingAtMost: effectiveMaxLiveControllers)
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -142,13 +175,14 @@ final class TabDeckViewController: UIViewController {
         //    only remounted on activation, and warm-up is skipped entirely during the post-warning
         //    cooldown (where the effective cap is 1: just the active editor).
         let underPressure = isUnderMemoryPressure
-        let limit = underPressure ? 1 : max(1, maxLiveControllers)
+        let projecting = isExternalDisplayActive
+        let limit = effectiveMaxLiveControllers
         if let activeTabID,
            controllers[activeTabID] == nil,
            let activeTab = tabs.first(where: { $0.id == activeTabID }) {
             mountController(for: activeTab, library: library)
         }
-        if !underPressure {
+        if !underPressure && !projecting {
             for tab in tabs where controllers[tab.id] == nil && !hibernatedIDs.contains(tab.id) {
                 guard controllers.count < limit else { break }
                 mountController(for: tab, library: library)

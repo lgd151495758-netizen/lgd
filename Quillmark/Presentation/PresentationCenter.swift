@@ -14,6 +14,9 @@ protocol PresentationContentSource: AnyObject {
     /// Hard floor (seconds) between captures that even forced refreshes must respect, derived from the
     /// measured render cost of this source (`0` = forced refreshes are never delayed).
     var minimumForcedProjectionCaptureInterval: TimeInterval { get }
+    /// GPU preview transform (in `captureRect`-point coordinates) mapping the last captured snapshot
+    /// onto the live scroll/zoom viewport while snapshots are deferred or in flight.
+    var currentProjectionPreviewTransform: CGAffineTransform { get }
     /// Called when the external display connects, disconnects, resizes, or changes fill mode.
     func presentationViewportDidChange()
     /// Captures the visible document content asynchronously on the main thread.
@@ -25,6 +28,7 @@ extension PresentationContentSource {
     var shouldDeferProjectionCapture: Bool { false }
     var minimumProjectionCaptureInterval: TimeInterval { 0 }
     var minimumForcedProjectionCaptureInterval: TimeInterval { 0 }
+    var currentProjectionPreviewTransform: CGAffineTransform { .identity }
 }
 
 /// Adaptive backpressure for external-display frame captures so slow `WKWebView.takeSnapshot`
@@ -104,31 +108,144 @@ enum ProjectionRenderBudget {
         return previous + (s - previous) * alpha
     }
 
-    /// Minimum spacing between captures so `averageCaptureDuration / interval <= maxDutyCycle`.
-    static func minimumInterval(averageCaptureDuration avg: TimeInterval) -> TimeInterval {
-        guard avg > 0 else { return 0 }
-        return min(avg / maxDutyCycle, maxIntervalSeconds)
+    /// Minimum spacing between captures so `averageCaptureDuration / interval <= maxDutyCycle`,
+    /// tightened at higher `zoomScale` so deep-zoom WebKit tiles never collide with AirPlay encoding.
+    static func minimumInterval(averageCaptureDuration avg: TimeInterval,
+                                zoomScale: Double = 1.0) -> TimeInterval {
+        let dutyInterval = avg > 0 ? min(avg / maxDutyCycle, maxIntervalSeconds) : 0
+        let zoomFloor: TimeInterval
+        if zoomScale > 2.2 {
+            zoomFloor = 0.45
+        } else if zoomScale > 1.25 {
+            zoomFloor = 0.28
+        } else {
+            zoomFloor = 0
+        }
+        return max(dutyInterval, zoomFloor)
     }
 
-    /// Fraction of the preferred snapshot width to render (sharp at rest, lighter while moving/heavy).
+    /// Fraction of the preferred snapshot width to render (sharp at rest, lighter while moving/heavy/zoomed).
     static func snapshotWidthScale(averageCaptureDuration avg: TimeInterval,
                                    isMoving: Bool,
-                                   memoryPressure: Bool) -> Double {
+                                   memoryPressure: Bool,
+                                   zoomScale: Double = 1.0) -> Double {
         var scale = 1.0
         if avg >= veryHeavyCaptureSeconds {
             scale = 0.6
         } else if avg >= heavyCaptureSeconds {
             scale = 0.75
         }
-        if isMoving { scale = min(scale, 0.67) }
-        if memoryPressure { scale = min(scale, 0.6) }
+        if zoomScale >= 2.5 {
+            scale = min(scale, 0.75)
+        } else if zoomScale >= 1.5 {
+            scale = min(scale, 0.85)
+        }
+        if isMoving {
+            if zoomScale >= 2.5 {
+                scale = min(scale, 0.55)
+            } else if zoomScale >= 1.5 {
+                scale = min(scale, 0.60)
+            } else {
+                scale = min(scale, 0.67)
+            }
+        }
+        if memoryPressure {
+            scale = min(scale, zoomScale >= 1.5 ? 0.55 : 0.6)
+        }
         return scale
+    }
+
+    /// Cooldown after pinch-to-zoom ends so WebKit finishes high-DPI tile re-rasterization before
+    /// `WKWebView.takeSnapshot` touches the shared render server.
+    static func postZoomSettleDelay(forZoomScale zoomScale: Double) -> TimeInterval {
+        if zoomScale >= 2.2 { return 0.50 }
+        if zoomScale > 1.25 { return 0.38 }
+        return 0.22
+    }
+
+    /// Coalescing window after Apple Pencil ink commits so multi-stroke writing triggers a single
+    /// settled snapshot instead of one full-screen snapshot per stroke.
+    static func inkCoalesceDelay(forZoomScale zoomScale: Double) -> TimeInterval {
+        zoomScale > 1.25 ? 0.42 : 0.25
     }
 
     static func snapshotWidthPoints(captureWidth: Double, preferredMaxWidth: Double, scale: Double) -> Double {
         guard captureWidth > 0 else { return 0 }
         let target = max(minSnapshotWidthPoints, preferredMaxWidth * max(0.1, min(scale, 1.0)))
         return min(captureWidth, target)
+    }
+}
+
+/// Scroll & zoom state at the instant a projection snapshot was dispatched.
+struct ProjectionViewportSnapshot: Equatable {
+    var contentOffset: CGPoint
+    var zoomScale: CGFloat
+    var captureRect: CGRect
+}
+
+/// Pure GPU preview math that maps the last captured snapshot onto the live scroll/zoom viewport
+/// at 60 fps (zero `WKWebView.takeSnapshot` during pinch-zoom or zoomed panning) and computes how
+/// much of the viewport is still covered by the cached image.
+enum ProjectionViewportPreview {
+    /// Affine transform in `captureRect`-point coordinates (top-left origin) mapping pixels from
+    /// `captured` into the current `live` viewport.
+    static func transformInCapturePoints(from captured: ProjectionViewportSnapshot,
+                                         to live: ProjectionViewportSnapshot) -> CGAffineTransform {
+        guard captured.zoomScale > 0.01, live.zoomScale > 0.01,
+              captured.captureRect.width > 1, captured.captureRect.height > 1,
+              live.captureRect.width > 1, live.captureRect.height > 1 else {
+            return .identity
+        }
+        if abs(captured.captureRect.width - live.captureRect.width) > 2
+            || abs(captured.captureRect.height - live.captureRect.height) > 2 {
+            return .identity
+        }
+        let relScale = live.zoomScale / captured.zoomScale
+        guard relScale.isFinite, relScale > 0.05, relScale < 20 else { return .identity }
+        let tx = relScale * (captured.contentOffset.x + captured.captureRect.minX)
+            - (live.contentOffset.x + live.captureRect.minX)
+        let ty = relScale * (captured.contentOffset.y + captured.captureRect.minY)
+            - (live.contentOffset.y + live.captureRect.minY)
+        guard tx.isFinite, ty.isFinite else { return .identity }
+        return CGAffineTransform(a: relScale, b: 0, c: 0, d: relScale, tx: tx, ty: ty)
+    }
+
+    /// Fraction in `[0, 1]` of `live.captureRect` still covered by the transformed `captured` image.
+    static func coverageRatio(from captured: ProjectionViewportSnapshot,
+                              to live: ProjectionViewportSnapshot) -> CGFloat {
+        let t = transformInCapturePoints(from: captured, to: live)
+        let liveBox = CGRect(origin: .zero, size: live.captureRect.size)
+        let liveArea = liveBox.width * liveBox.height
+        guard liveArea > 1 else { return 1 }
+        let mapped = CGRect(
+            x: t.tx,
+            y: t.ty,
+            width: captured.captureRect.width * t.a,
+            height: captured.captureRect.height * t.d
+        )
+        let overlap = liveBox.intersection(mapped)
+        guard !overlap.isNull, overlap.width > 0, overlap.height > 0 else { return 0 }
+        return min(1, max(0, (overlap.width * overlap.height) / liveArea))
+    }
+
+    /// Converts a capture-point transform into the external display container's coordinate space.
+    static func transformForDisplay(captureTransform: CGAffineTransform,
+                                    captureSize: CGSize,
+                                    displaySize: CGSize) -> CGAffineTransform {
+        guard captureSize.width > 0, captureSize.height > 0,
+              displaySize.width > 0, displaySize.height > 0 else {
+            return .identity
+        }
+        let sx = displaySize.width / captureSize.width
+        let sy = displaySize.height / captureSize.height
+        return CGAffineTransform(
+            a: captureTransform.a,
+            b: captureTransform.b,
+            c: captureTransform.c,
+            d: captureTransform.d,
+            tx: captureTransform.tx * sx,
+            ty: captureTransform.ty * sy
+        )
     }
 }
 
@@ -451,6 +568,7 @@ final class PresentationCenter: ObservableObject {
 
     private weak var contentSource: PresentationContentSource?
     private var liveOverlay: LiveOverlayState = .empty
+    private var previewTransform: CGAffineTransform = .identity
 
     private var accessoryTokens: [ObjectIdentifier: (host: WeakViewController, token: AnyObject)] = [:]
     private var displayLink: CADisplayLink?
@@ -694,6 +812,7 @@ final class PresentationCenter: ObservableObject {
         externalScreen = nil
         presenter = nil
         attachmentKind = .none
+        previewTransform = .identity
         cancelInFlightCapture()
         isExternalDisplayConnected = false
         if isFrozen {
@@ -707,6 +826,8 @@ final class PresentationCenter: ObservableObject {
 
     func setContentSource(_ source: PresentationContentSource) {
         contentSource = source
+        previewTransform = .identity
+        presenter?.updatePreviewTransform(.identity)
         cancelInFlightCapture()
         scanDisplays()
         source.presentationViewportDidChange()
@@ -720,6 +841,8 @@ final class PresentationCenter: ObservableObject {
     func clearContentSource(_ source: PresentationContentSource) {
         guard contentSource === source else { return }
         contentSource = nil
+        previewTransform = .identity
+        presenter?.updatePreviewTransform(.identity)
         cancelInFlightCapture()
         liveOverlay = .empty
         presenter?.updateLiveOverlay(.empty)
@@ -742,6 +865,14 @@ final class PresentationCenter: ObservableObject {
         liveOverlay = state
         guard isShowingContentOnly, !isFrozen else { return }
         presenter?.updateLiveOverlay(filteredOverlay(state))
+    }
+
+    /// Updates the GPU preview transform on the external display image layer (60 fps pan/zoom
+    /// feedback without issuing `WKWebView.takeSnapshot` during interactive gestures).
+    func updatePreviewTransform(_ transform: CGAffineTransform) {
+        previewTransform = transform
+        guard isShowingContentOnly, !isFrozen else { return }
+        presenter?.updatePreviewTransform(transform)
     }
 
     /// Wakes the projection loop immediately to full 24 fps when scrolling, zooming, flipping pages,
@@ -870,7 +1001,9 @@ final class PresentationCenter: ObservableObject {
         case .paused:
             return
         case .lowPowerPulse:
-            let minInterval = 1.0 / Double(Self.idlePulseFramesPerSecond + 0.5)
+            let minInterval: TimeInterval = isShowingContentOnly
+                ? (1.0 / Double(Self.idlePulseFramesPerSecond + 0.5))
+                : 0.5
             guard now - lastCaptureDispatchedAt >= minInterval else { return }
             captureNextFrame(force: false)
         case .active:
@@ -934,7 +1067,9 @@ final class PresentationCenter: ObservableObject {
                 guard !self.isFrozen else { return }
                 guard let image, size.width > 0, size.height > 0 else { return }
                 guard self.isShowingContentOnly else { return }
-                self.presenter?.show(image: image, sourceSize: size)
+                let nextTransform = self.contentSource?.currentProjectionPreviewTransform ?? .identity
+                self.previewTransform = nextTransform
+                self.presenter?.show(image: image, sourceSize: size, previewTransform: nextTransform)
             }
             return
         }
@@ -1010,6 +1145,7 @@ final class PresentationViewController: UIViewController {
     }
     var onBoundsChanged: (() -> Void)?
 
+    private let imageClipContainer = UIView()
     private let imageView = UIImageView()
     private let overlayContainer = CALayer()
     private let geometryOverlayView = ProjectedGeometryOverlayView()
@@ -1027,6 +1163,8 @@ final class PresentationViewController: UIViewController {
 
     private var sourceSize: CGSize = .zero
     private var lastBoundsSize: CGSize = .zero
+    private var lastTargetFrame: CGRect = .zero
+    private var currentPreviewCaptureTransform: CGAffineTransform = .identity
     private var lastOverlay: LiveOverlayState = .empty
     /// Per shape layer: the source path + transform its current (transformed) `path` was produced from, so
     /// unchanged paths (frozen live-stroke prefix, pending strokes) are not re-copied on every pencil event.
@@ -1036,10 +1174,16 @@ final class PresentationViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .black
 
+        imageClipContainer.backgroundColor = .white
+        imageClipContainer.clipsToBounds = true
+        imageClipContainer.isHidden = true
+        view.addSubview(imageClipContainer)
+
         imageView.contentMode = .scaleToFill
         imageView.backgroundColor = .white
-        imageView.isHidden = true
-        view.addSubview(imageView)
+        imageView.layer.anchorPoint = .zero
+        imageView.layer.position = .zero
+        imageClipContainer.addSubview(imageView)
 
         overlayContainer.masksToBounds = true
         view.layer.addSublayer(overlayContainer)
@@ -1135,11 +1279,38 @@ final class PresentationViewController: UIViewController {
         updateContentGeometry()
     }
 
-    func show(image: UIImage, sourceSize: CGSize) {
+    func show(image: UIImage, sourceSize: CGSize, previewTransform: CGAffineTransform = .identity) {
+        let sizeChanged = abs(self.sourceSize.width - sourceSize.width) > 0.5
+            || abs(self.sourceSize.height - sourceSize.height) > 0.5
         self.sourceSize = sourceSize
+        self.currentPreviewCaptureTransform = previewTransform
+        let target = PresentationLayout.frame(for: sourceSize, in: view.bounds, mode: fillMode)
+        let geometryChanged = sizeChanged || lastTargetFrame != target || lastTargetFrame.isEmpty
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         imageView.image = image
-        imageView.isHidden = false
-        updateContentGeometry()
+        imageClipContainer.isHidden = false
+        if geometryChanged {
+            updateContentGeometryInTransaction(target: target)
+        } else {
+            applyPreviewTransformInTransaction()
+        }
+        CATransaction.commit()
+
+        if geometryChanged {
+            applyOverlay()
+        }
+    }
+
+    func updatePreviewTransform(_ captureTransform: CGAffineTransform) {
+        guard currentPreviewCaptureTransform != captureTransform else { return }
+        currentPreviewCaptureTransform = captureTransform
+        guard !imageClipContainer.isHidden, lastTargetFrame.width > 0, lastTargetFrame.height > 0 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        applyPreviewTransformInTransaction()
+        CATransaction.commit()
     }
 
     func updateLiveOverlay(_ state: LiveOverlayState) {
@@ -1152,7 +1323,19 @@ final class PresentationViewController: UIViewController {
         guard target.width > 0, target.height > 0 else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        imageView.frame = target
+        updateContentGeometryInTransaction(target: target)
+        CATransaction.commit()
+        applyOverlay()
+    }
+
+    private func updateContentGeometryInTransaction(target: CGRect) {
+        guard target.width > 0, target.height > 0 else { return }
+        lastTargetFrame = target
+        imageClipContainer.frame = target
+        imageView.layer.setAffineTransform(.identity)
+        imageView.layer.bounds = CGRect(origin: .zero, size: target.size)
+        imageView.layer.position = .zero
+        applyPreviewTransformInTransaction()
         overlayContainer.frame = target
         geometryOverlayView.frame = target
         pendingFillContainer.frame = overlayContainer.bounds
@@ -1165,8 +1348,15 @@ final class PresentationViewController: UIViewController {
         eraserCursorLayer.frame = overlayContainer.bounds
         laserGlowLayer.frame = overlayContainer.bounds
         laserCoreLayer.frame = overlayContainer.bounds
-        CATransaction.commit()
-        applyOverlay()
+    }
+
+    private func applyPreviewTransformInTransaction() {
+        let displayTransform = ProjectionViewportPreview.transformForDisplay(
+            captureTransform: currentPreviewCaptureTransform,
+            captureSize: sourceSize,
+            displaySize: imageClipContainer.bounds.size
+        )
+        imageView.layer.setAffineTransform(displayTransform)
     }
 
     private func applyOverlay() {

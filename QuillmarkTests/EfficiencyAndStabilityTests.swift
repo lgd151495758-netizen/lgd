@@ -803,4 +803,118 @@ final class EfficiencyAndStabilityTests: XCTestCase {
         XCTAssertTrue(center.isUnderMemoryPressure)
         XCTAssertLessThanOrEqual(center.preferredSnapshotMaxWidthPoints, 1280)
     }
+
+    // MARK: 16. Zero-Idle Zoom-Aware Budget, GPU Preview Transform & AirPlay Tab Hibernation
+
+    @MainActor
+    func testZoomAwareBudgetGPUPreviewMathAndAirPlayTabHibernation() throws {
+        // 1. Zoom-aware budget imposes stricter interval floors & lighter widths at deep zoom.
+        XCTAssertEqual(ProjectionRenderBudget.minimumInterval(averageCaptureDuration: 0.01, zoomScale: 1.0),
+                       0.04, accuracy: 0.0001)
+        XCTAssertGreaterThanOrEqual(
+            ProjectionRenderBudget.minimumInterval(averageCaptureDuration: 0.01, zoomScale: 1.8), 0.28
+        )
+        XCTAssertGreaterThanOrEqual(
+            ProjectionRenderBudget.minimumInterval(averageCaptureDuration: 0.01, zoomScale: 2.8), 0.45
+        )
+        XCTAssertLessThanOrEqual(
+            ProjectionRenderBudget.snapshotWidthScale(averageCaptureDuration: 0.01, isMoving: false,
+                                                      memoryPressure: false, zoomScale: 2.8), 0.75
+        )
+        XCTAssertLessThanOrEqual(
+            ProjectionRenderBudget.snapshotWidthScale(averageCaptureDuration: 0.01, isMoving: true,
+                                                      memoryPressure: false, zoomScale: 2.8), 0.55
+        )
+        XCTAssertLessThan(ProjectionRenderBudget.postZoomSettleDelay(forZoomScale: 1.0),
+                          ProjectionRenderBudget.postZoomSettleDelay(forZoomScale: 1.8))
+        XCTAssertLessThan(ProjectionRenderBudget.postZoomSettleDelay(forZoomScale: 1.8),
+                          ProjectionRenderBudget.postZoomSettleDelay(forZoomScale: 2.8))
+        XCTAssertGreaterThan(ProjectionRenderBudget.inkCoalesceDelay(forZoomScale: 2.0),
+                             ProjectionRenderBudget.inkCoalesceDelay(forZoomScale: 1.0))
+        XCTAssertLessThanOrEqual(WebInkBridge.maxProjectionZoomScale, WebInkBridge.maxAllowedZoomScale)
+        XCTAssertGreaterThanOrEqual(WebInkBridge.maxProjectionZoomScale, 2.5)
+
+        // 2. GPU preview transform maps pan and pinch-zoom pixel-accurately into capture & display space.
+        let rect = CGRect(x: 0, y: 0, width: 1000, height: 500)
+        let base = ProjectionViewportSnapshot(contentOffset: .zero, zoomScale: 1.0, captureRect: rect)
+
+        // Pure pan down by 100pt -> content shifts up by -100pt and 80% remains covered.
+        let panned = ProjectionViewportSnapshot(contentOffset: CGPoint(x: 0, y: 100), zoomScale: 1.0, captureRect: rect)
+        let panTransform = ProjectionViewportPreview.transformInCapturePoints(from: base, to: panned)
+        XCTAssertEqual(panTransform.a, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(panTransform.tx, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(panTransform.ty, -100.0, accuracy: 0.0001)
+        XCTAssertEqual(ProjectionViewportPreview.coverageRatio(from: base, to: panned), 0.8, accuracy: 0.001)
+
+        // 2x zoom keeping document point (300, 200) fixed on screen (offset becomes (300, 200)).
+        let zoomed = ProjectionViewportSnapshot(contentOffset: CGPoint(x: 300, y: 200), zoomScale: 2.0, captureRect: rect)
+        let zoomTransform = ProjectionViewportPreview.transformInCapturePoints(from: base, to: zoomed)
+        let anchorAfter = CGPoint(x: 300, y: 200).applying(zoomTransform)
+        XCTAssertEqual(anchorAfter.x, 300, accuracy: 0.01)
+        XCTAssertEqual(anchorAfter.y, 200, accuracy: 0.01)
+        let rightAfter = CGPoint(x: 400, y: 200).applying(zoomTransform)
+        XCTAssertEqual(rightAfter.x, 500, accuracy: 0.01)
+        XCTAssertEqual(ProjectionViewportPreview.coverageRatio(from: base, to: zoomed), 1.0, accuracy: 0.001)
+
+        // Zooming back out from 2x to 1x leaves 25% of the viewport covered by the old zoomed snapshot.
+        let zoomOutCoverage = ProjectionViewportPreview.coverageRatio(from: zoomed, to: base)
+        XCTAssertEqual(zoomOutCoverage, 0.25, accuracy: 0.001)
+
+        // Display-space transform scales translation to the 1920x960 external container.
+        let displayTransform = ProjectionViewportPreview.transformForDisplay(
+            captureTransform: panTransform,
+            captureSize: rect.size,
+            displaySize: CGSize(width: 2000, height: 1000)
+        )
+        XCTAssertEqual(displayTransform.ty, -200, accuracy: 0.01)
+
+        // Mismatched capture rect size falls back cleanly to identity.
+        let rotated = ProjectionViewportSnapshot(contentOffset: CGPoint(x: 20, y: 30), zoomScale: 1.5,
+                                                 captureRect: CGRect(x: 0, y: 0, width: 500, height: 1000))
+        XCTAssertEqual(ProjectionViewportPreview.transformInCapturePoints(from: base, to: rotated), .identity)
+
+        // 3. Static HTML editor starts at 0 fps idle (`prefersContinuousProjectionRefresh == false`).
+        let staged = root.appendingPathComponent("idle-html", isDirectory: true)
+        try FileManager.default.createDirectory(at: staged, withIntermediateDirectories: true)
+        try "<!doctype html><html><body><p>static</p></body></html>".write(
+            to: staged.appendingPathComponent("index.html"), atomically: true, encoding: .utf8
+        )
+        let htmlMeta = try library.createDocument(title: "idle-html", pdfData: nil, layout: .live,
+                                                  sourceKind: .htmlFile, sourceURL: "index.html",
+                                                  stagedSource: staged, sourceEntry: "index.html")
+        let htmlSession = DocumentSession(meta: htmlMeta, library: library, tool: ToolSettings())
+        let webVC = WebEditorViewController(session: htmlSession, library: library)
+        webVC.loadViewIfNeeded()
+        XCTAssertFalse(webVC.prefersContinuousProjectionRefresh,
+                       "idle HTML must pause at 0 fps until real DOM/rAF animation occurs")
+
+        // 4. TabDeckViewController proactively hibernates inactive tabs when external display connects.
+        let manager = TabManager()
+        var metas: [DocumentMeta] = []
+        for i in 1...3 {
+            let meta = try library.createDocument(title: "airplay-\(i)", pdfData: makePDFData(pageCount: 1),
+                                                  layout: .pdf, sourceKind: .pdfFile, sourceURL: "ap\(i).pdf", stagedSource: nil)
+            metas.append(meta)
+        }
+        let deck = TabDeckViewController()
+        deck.maxLiveControllers = 3
+        deck.maxLiveControllersDuringProjection = 1
+        deck.isExternalDisplayActiveOverride = false
+        deck.view.frame = CGRect(x: 0, y: 0, width: 1024, height: 768)
+        for meta in metas {
+            _ = manager.open(meta, library: library)
+            deck.sync(tabs: manager.tabs, activeTabID: manager.activeTabID, isWorkspaceVisible: true, library: library)
+        }
+        XCTAssertEqual(deck.liveControllerCount, 3)
+
+        // Connecting AirPlay immediately drops inactive tabs and suppresses background warm-up.
+        deck.isExternalDisplayActiveOverride = true
+        deck.handleExternalDisplayConnected()
+        XCTAssertEqual(deck.effectiveMaxLiveControllers, 1)
+        XCTAssertEqual(deck.liveControllerCount, 1)
+        XCTAssertNotNil(deck.controller(for: metas[2].id))
+        deck.sync(tabs: manager.tabs, activeTabID: manager.activeTabID, isWorkspaceVisible: true, library: library)
+        XCTAssertEqual(deck.liveControllerCount, 1, "sync must not rebuild hibernated tabs while projecting")
+        deck.teardownAllTabs()
+    }
 }

@@ -356,4 +356,42 @@ final class WebLiveTests: XCTestCase {
         XCTAssertEqual(countAfterChurn, countBeforeClose,
                        "pure text churn & scrolls must never re-scan DOM for detached modal strokes")
     }
+
+    func testEventDrivenPageDirtyTracksDOMMutationsAndRAFWithoutBreakingCancel() async throws {
+        var events: [Bool] = []
+        bridge.onPageVisualActivity = { continuous in
+            events.append(continuous)
+        }
+        // Let any initial load notifications drain before asserting.
+        try await Task.sleep(nanoseconds: 250_000_000)
+        events.removeAll()
+
+        // 1. Plain scroll events must NOT falsely mark the page dirty (handled by GPU preview).
+        try await run("document.dispatchEvent(new Event('scroll'));")
+        try await Task.sleep(nanoseconds: 180_000_000)
+        XCTAssertTrue(events.isEmpty, "plain scroll must not emit pageDirty")
+
+        // 2. Real DOM mutation (e.g. expanding an answer card) emits a non-continuous dirty event.
+        try await run("document.getElementById('top').style.height = '240px';")
+        let domDirty = await waitUntil { events.contains(false) }
+        XCTAssertTrue(domDirty, "DOM mutation must notify WebInkBridge.onPageVisualActivity(false)")
+
+        // 3. Page requestAnimationFrame emits continuous=true AND preserves cancelAnimationFrame handles.
+        try await Task.sleep(nanoseconds: 260_000_000)
+        events.removeAll()
+        try await run("""
+        window.__qmTestRafFired = false;
+        var h = window.requestAnimationFrame(function () { window.__qmTestRafFired = true; });
+        window.cancelAnimationFrame(h);
+        """)
+        let rafDirty = await waitUntil { events.contains(true) }
+        XCTAssertTrue(rafDirty, "requestAnimationFrame must notify WebInkBridge.onPageVisualActivity(true)")
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let rawFired = try await bridge.webView.callAsyncJavaScript(
+            "return !!window.__qmTestRafFired;",
+            arguments: [:], in: nil, contentWorld: .page
+        ) as? Bool
+        let fired = try XCTUnwrap(rawFired)
+        XCTAssertFalse(fired, "wrapping requestAnimationFrame must preserve cancelAnimationFrame handle semantics")
+    }
 }

@@ -5,6 +5,7 @@
   'use strict';
   if (window.__qm) { return; }
 
+  var nativeRAF = typeof window.requestAnimationFrame === 'function' ? window.requestAnimationFrame : null;
   var NS = 'http://www.w3.org/2000/svg';
   var Z_HIGHLIGHT = '2147483000';
   var Z_TAPE = '2147483001';
@@ -164,7 +165,8 @@
     if (strokes.size === 0) { return; }
     if (!scheduled) {
       scheduled = true;
-      requestAnimationFrame(layout);
+      if (nativeRAF) { nativeRAF.call(window, layout); }
+      else { setTimeout(layout, 16); }
     }
   }
 
@@ -480,6 +482,23 @@
     return false;
   }
 
+  var lastDirtyPost = 0;
+  var lastContinuousPost = 0;
+  var INTERACTIVE_DRAG_SELECTOR = 'canvas, input, select, textarea, [role="slider"], [role="spinbutton"], video';
+  function notifyPageDirty(continuous) {
+    var now = Date.now();
+    if (continuous) {
+      if (now - lastContinuousPost > 220) {
+        lastContinuousPost = now;
+        lastDirtyPost = now;
+        post({ type: 'pageDirty', continuous: true });
+      }
+    } else if (now - lastDirtyPost > 120) {
+      lastDirtyPost = now;
+      post({ type: 'pageDirty', continuous: false });
+    }
+  }
+
   // Re-place ink whenever the page may have moved. Mutations of our own layer are ignored.
   // Pure text/readout churn (e.g. 60fps 3D angle readouts) is throttled and never invalidates
   // detached anchor resolution caches.
@@ -506,6 +525,7 @@
     }
     if (hasElementTreeChange) { domMutationVersion++; }
     if (!hasPageMutation) { return; }
+    notifyPageDirty(false);
     if (hasLayoutMutation) {
       schedule();
     } else {
@@ -518,25 +538,46 @@
   }
   window.addEventListener('resize', schedule);
   document.addEventListener('scroll', scheduleThrottled, { capture: true, passive: true });
-  document.addEventListener('load', schedule, true);
-  document.addEventListener('transitionend', schedule, true);
-  document.addEventListener('animationend', schedule, true);
-  document.addEventListener('toggle', schedule, true);
+  document.addEventListener('load', function () {
+    schedule();
+    notifyPageDirty(false);
+  }, true);
+  document.addEventListener('transitionstart', function () { notifyPageDirty(true); }, { capture: true, passive: true });
+  document.addEventListener('transitionend', function () {
+    schedule();
+    notifyPageDirty(false);
+  }, true);
+  document.addEventListener('animationstart', function () { notifyPageDirty(true); }, { capture: true, passive: true });
+  document.addEventListener('animationiteration', function () { notifyPageDirty(true); }, { capture: true, passive: true });
+  document.addEventListener('animationend', function () {
+    schedule();
+    notifyPageDirty(false);
+  }, true);
+  document.addEventListener('toggle', function () {
+    schedule();
+    notifyPageDirty(false);
+  }, true);
 
-  // Wake smart projection to full fps during live finger interaction with canvas/sliders/buttons.
-  var lastActivityPost = 0;
-  function notifyActivity() {
-    var now = Date.now();
-    if (now - lastActivityPost > 300) {
-      lastActivityPost = now;
-      post({ type: 'activity' });
-    }
+  // Event-driven projection dirty tracking: wake external-display snapshots ONLY when the page
+  // actually mutates, animates (requestAnimationFrame / CSS animation / video), or receives
+  // interactive widget input—so static zoomed HTML stays at 0 fps instead of polling takeSnapshot.
+  if (nativeRAF) {
+    window.requestAnimationFrame = function (cb) {
+      notifyPageDirty(true);
+      return nativeRAF.call(window, cb);
+    };
   }
-  window.addEventListener('pointerdown', notifyActivity, { passive: true, capture: true });
+  window.addEventListener('click', function () { notifyPageDirty(false); }, { passive: true, capture: true });
+  window.addEventListener('input', function () { notifyPageDirty(false); }, { passive: true, capture: true });
+  window.addEventListener('change', function () { notifyPageDirty(false); }, { passive: true, capture: true });
+  document.addEventListener('timeupdate', function () { notifyPageDirty(true); }, { passive: true, capture: true });
   window.addEventListener('pointermove', function (e) {
-    if (e.buttons || e.pressure > 0) { notifyActivity(); }
+    if (!(e.buttons || e.pressure > 0)) { return; }
+    var el = elementOf(e.target);
+    if (el && el.closest && el.closest(INTERACTIVE_DRAG_SELECTOR)) {
+      notifyPageDirty(true);
+    }
   }, { passive: true, capture: true });
-  window.addEventListener('input', notifyActivity, { passive: true, capture: true });
 
   // Prevent WebKit text selection from reacting to Apple Pencil without installing a non-passive
   // `touchstart` listener on `window` (which would disable WebKit's compositor async scroll/pinch).

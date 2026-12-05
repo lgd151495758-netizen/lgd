@@ -22,6 +22,9 @@ final class WebInkBridge: NSObject, WKScriptMessageHandler {
     var onPlacementsChanged: (() -> Void)?
     var onToggleTape: ((UUID) -> Void)?
     var onUserActivity: (() -> Void)?
+    /// Fired when the live DOM, CSS animations, `<video>`, or page `requestAnimationFrame`
+    /// indicates actual visual changes (`continuous == true` during active animations/3D drags).
+    var onPageVisualActivity: ((_ continuous: Bool) -> Void)?
     var onImageTapGuarded: (() -> Void)?
 
     /// What the page currently shows, to send only differences.
@@ -44,6 +47,9 @@ final class WebInkBridge: NSObject, WKScriptMessageHandler {
     /// Safe upper bound for pinch-to-zoom on live HTML pages so heavy SVG/Canvas courseware
     /// stays crisp without exploding WebKit tile/GPU memory on 4GB iPads.
     static let maxAllowedZoomScale: CGFloat = 4.0
+    /// Stricter zoom ceiling while an external AirPlay/HDMI display is connected: 3.0x cuts
+    /// worst-case `@2x` WebKit tile pixel area nearly in half (36x vs 64x) while keeping text huge on TVs.
+    static let maxProjectionZoomScale: CGFloat = 3.0
 
     /// The page always lays out at the iPad's width (requested by the user), whatever it declares.
     static let viewportSource = """
@@ -249,6 +255,9 @@ final class WebInkBridge: NSObject, WKScriptMessageHandler {
             }
         case "activity":
             onUserActivity?()
+        case "pageDirty":
+            let continuous = (body["continuous"] as? Bool) ?? ((body["continuous"] as? NSNumber)?.boolValue ?? false)
+            onPageVisualActivity?(continuous)
         case "imageTapGuarded":
             onImageTapGuarded?()
         default:
