@@ -301,6 +301,20 @@
     setImageTapGuard: function (enabled) {
       imageTapGuardEnabled = !!enabled;
       lastGuardTap = { el: null, time: 0, x: 0, y: 0 };
+    },
+    setLiveCanvasStreaming: function (enabled) {
+      liveCanvasStreaming = !!enabled;
+      if (!liveCanvasStreaming) {
+        dirtyCanvases.clear();
+        canvasFrameInFlight = false;
+        if (canvasFlushTimer) { clearTimeout(canvasFlushTimer); canvasFlushTimer = 0; }
+      }
+    },
+    ackCanvasFrame: function () {
+      canvasFrameInFlight = false;
+      if (liveCanvasStreaming && dirtyCanvases.size > 0) {
+        scheduleCanvasStreamFlush();
+      }
     }
   };
 
@@ -484,19 +498,230 @@
 
   var lastDirtyPost = 0;
   var lastContinuousPost = 0;
+  var pendingDirtyRect = null;
   var INTERACTIVE_DRAG_SELECTOR = 'canvas, input, select, textarea, [role="slider"], [role="spinbutton"], video';
-  function notifyPageDirty(continuous) {
+
+  function unionDirtyRect(el) {
+    if (!el || el === document.body || el === document.documentElement || el === layer || layer.contains(el)) {
+      return;
+    }
+    var target = el;
+    if (el.closest) {
+      var svg = el.closest('svg');
+      if (svg && !layer.contains(svg)) { target = svg; }
+    }
+    if (!target.getBoundingClientRect) { return; }
+    var r = docRect(target);
+    if (r.w < 4 || r.h < 4) { return; }
+    if (!pendingDirtyRect) {
+      pendingDirtyRect = { minX: r.x, minY: r.y, maxX: r.x + r.w, maxY: r.y + r.h };
+    } else {
+      if (r.x < pendingDirtyRect.minX) { pendingDirtyRect.minX = r.x; }
+      if (r.y < pendingDirtyRect.minY) { pendingDirtyRect.minY = r.y; }
+      if (r.x + r.w > pendingDirtyRect.maxX) { pendingDirtyRect.maxX = r.x + r.w; }
+      if (r.y + r.h > pendingDirtyRect.maxY) { pendingDirtyRect.maxY = r.y + r.h; }
+    }
+  }
+
+  function consumePendingDirtyRect() {
+    if (!pendingDirtyRect) { return null; }
+    var rect = {
+      x: pendingDirtyRect.minX,
+      y: pendingDirtyRect.minY,
+      w: pendingDirtyRect.maxX - pendingDirtyRect.minX,
+      h: pendingDirtyRect.maxY - pendingDirtyRect.minY
+    };
+    pendingDirtyRect = null;
+    return (rect.w >= 4 && rect.h >= 4) ? rect : null;
+  }
+
+  function notifyPageDirty(continuous, el) {
+    if (el) { unionDirtyRect(el); }
     var now = Date.now();
     if (continuous) {
-      if (now - lastContinuousPost > 220) {
+      if (now - lastContinuousPost > 160) {
         lastContinuousPost = now;
         lastDirtyPost = now;
-        post({ type: 'pageDirty', continuous: true });
+        var msg = { type: 'pageDirty', continuous: true };
+        var dr = consumePendingDirtyRect();
+        if (dr) { msg.rect = dr; }
+        post(msg);
       }
-    } else if (now - lastDirtyPost > 120) {
+    } else if (now - lastDirtyPost > 100) {
       lastDirtyPost = now;
-      post({ type: 'pageDirty', continuous: false });
+      var msg2 = { type: 'pageDirty', continuous: false };
+      var dr2 = consumePendingDirtyRect();
+      if (dr2) { msg2.rect = dr2; }
+      post(msg2);
     }
+  }
+
+  // Zero-snapshot live <canvas> streaming for 2D/WebGL 3D models:
+  // When external-display projection is active, capture drawn <canvas> bitmaps right at the
+  // end of the synchronous draw microtask and stream lightweight JPEGs to Swift (~25-30 fps,
+  // zero backboardd/WKWebView.takeSnapshot overhead even on huge zoomed HTML pages).
+  var liveCanvasStreaming = false;
+  var dirtyCanvases = new Set();
+  var canvasFlushMicrotaskQueued = false;
+  var canvasFlushTimer = 0;
+  var canvasFrameInFlight = false;
+  var lastCanvasFrameAt = 0;
+  var canvasIdSeq = 0;
+  var streamScratchCanvas = null;
+  var streamScratchCtx = null;
+  var MIN_CANVAS_FRAME_MS = 33;
+  var MAX_CANVAS_STREAM_WIDTH = 720;
+  var CANVAS_INFLIGHT_WATCHDOG_MS = 220;
+
+  function resolveOpaqueBg(el) {
+    var cur = el;
+    for (var i = 0; cur && i < 4 && cur !== document.documentElement; i++) {
+      var bg = getComputedStyle(cur).backgroundColor;
+      if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') {
+        return bg;
+      }
+      cur = cur.parentElement;
+    }
+    return '#ffffff';
+  }
+
+  function encodeCanvasFrame(canvas) {
+    if (!canvas || !canvas.isConnected || canvas.__qmTainted) { return null; }
+    var cw = canvas.width | 0;
+    var ch = canvas.height | 0;
+    if (cw < 24 || ch < 24) { return null; }
+    var vr = canvas.getBoundingClientRect();
+    if (vr.width < 24 || vr.height < 24) { return null; }
+    var vh = window.innerHeight || document.documentElement.clientHeight || 1200;
+    var vw = window.innerWidth || document.documentElement.clientWidth || 1600;
+    if (vr.bottom < -400 || vr.top > vh + 400 || vr.right < -400 || vr.left > vw + 400) {
+      return null;
+    }
+    var outW = cw;
+    var outH = ch;
+    if (outW > MAX_CANVAS_STREAM_WIDTH) {
+      var scale = MAX_CANVAS_STREAM_WIDTH / outW;
+      outW = MAX_CANVAS_STREAM_WIDTH;
+      outH = Math.max(16, Math.round(ch * scale));
+    }
+    var dataUrl = null;
+    try {
+      if (!streamScratchCanvas) {
+        streamScratchCanvas = document.createElement('canvas');
+        streamScratchCanvas.__qmInternal = true;
+        streamScratchCtx = streamScratchCanvas.getContext('2d');
+      }
+      if (streamScratchCtx) {
+        if (streamScratchCanvas.width !== outW || streamScratchCanvas.height !== outH) {
+          streamScratchCanvas.width = outW;
+          streamScratchCanvas.height = outH;
+        }
+        streamScratchCtx.fillStyle = resolveOpaqueBg(canvas);
+        streamScratchCtx.fillRect(0, 0, outW, outH);
+        streamScratchCtx.drawImage(canvas, 0, 0, outW, outH);
+        dataUrl = streamScratchCanvas.toDataURL('image/jpeg', 0.80);
+      } else {
+        dataUrl = canvas.toDataURL('image/jpeg', 0.80);
+      }
+    } catch (e) {
+      canvas.__qmTainted = true;
+      return null;
+    }
+    if (!dataUrl || dataUrl.indexOf('base64,') === -1) { return null; }
+    var b64 = dataUrl.slice(dataUrl.indexOf('base64,') + 7);
+    if (!canvas.__qmCanvasId) {
+      canvasIdSeq++;
+      canvas.__qmCanvasId = 'c' + canvasIdSeq;
+    }
+    var radius = parseFloat(getComputedStyle(canvas).borderRadius) || 0;
+    return {
+      id: canvas.__qmCanvasId,
+      x: vr.left + window.scrollX,
+      y: vr.top + window.scrollY,
+      w: vr.width,
+      h: vr.height,
+      r: radius,
+      data: b64
+    };
+  }
+
+  function flushDirtyCanvases() {
+    canvasFlushMicrotaskQueued = false;
+    if (!liveCanvasStreaming || dirtyCanvases.size === 0) {
+      dirtyCanvases.clear();
+      return;
+    }
+    var now = Date.now();
+    if (canvasFrameInFlight && (now - lastCanvasFrameAt) < CANVAS_INFLIGHT_WATCHDOG_MS) {
+      if (!canvasFlushTimer) {
+        canvasFlushTimer = setTimeout(function () {
+          canvasFlushTimer = 0;
+          flushDirtyCanvases();
+        }, MIN_CANVAS_FRAME_MS);
+      }
+      return;
+    }
+    var elapsed = now - lastCanvasFrameAt;
+    if (elapsed < MIN_CANVAS_FRAME_MS) {
+      if (!canvasFlushTimer) {
+        canvasFlushTimer = setTimeout(function () {
+          canvasFlushTimer = 0;
+          flushDirtyCanvases();
+        }, Math.max(8, MIN_CANVAS_FRAME_MS - elapsed));
+      }
+      return;
+    }
+    var list = [];
+    dirtyCanvases.forEach(function (cv) { list.push(cv); });
+    dirtyCanvases.clear();
+
+    var frames = [];
+    for (var i = 0; i < list.length && frames.length < 2; i++) {
+      var encoded = encodeCanvasFrame(list[i]);
+      if (encoded) { frames.push(encoded); }
+    }
+    if (frames.length > 0) {
+      lastCanvasFrameAt = now;
+      canvasFrameInFlight = true;
+      post({ type: 'canvasFrames', frames: frames });
+    }
+  }
+
+  function scheduleCanvasStreamFlush() {
+    if (!liveCanvasStreaming || canvasFlushMicrotaskQueued) { return; }
+    canvasFlushMicrotaskQueued = true;
+    if (typeof Promise === 'function') {
+      Promise.resolve().then(flushDirtyCanvases);
+    } else {
+      setTimeout(flushDirtyCanvases, 0);
+    }
+  }
+
+  function hookCanvasProto(proto, method) {
+    if (!proto || typeof proto[method] !== 'function') { return; }
+    var orig = proto[method];
+    proto[method] = function () {
+      if (liveCanvasStreaming && this && this.canvas && !this.canvas.__qmInternal && !this.canvas.__qmTainted && !dirtyCanvases.has(this.canvas)) {
+        dirtyCanvases.add(this.canvas);
+        scheduleCanvasStreamFlush();
+      }
+      return orig.apply(this, arguments);
+    };
+  }
+  if (window.CanvasRenderingContext2D && window.CanvasRenderingContext2D.prototype) {
+    hookCanvasProto(window.CanvasRenderingContext2D.prototype, 'clearRect');
+    hookCanvasProto(window.CanvasRenderingContext2D.prototype, 'fillRect');
+    hookCanvasProto(window.CanvasRenderingContext2D.prototype, 'stroke');
+  }
+  if (window.WebGLRenderingContext && window.WebGLRenderingContext.prototype) {
+    hookCanvasProto(window.WebGLRenderingContext.prototype, 'clear');
+    hookCanvasProto(window.WebGLRenderingContext.prototype, 'drawArrays');
+    hookCanvasProto(window.WebGLRenderingContext.prototype, 'drawElements');
+  }
+  if (window.WebGL2RenderingContext && window.WebGL2RenderingContext.prototype) {
+    hookCanvasProto(window.WebGL2RenderingContext.prototype, 'clear');
+    hookCanvasProto(window.WebGL2RenderingContext.prototype, 'drawArrays');
+    hookCanvasProto(window.WebGL2RenderingContext.prototype, 'drawElements');
   }
 
   // Re-place ink whenever the page may have moved. Mutations of our own layer are ignored.
@@ -511,6 +736,7 @@
       var target = r.target;
       if (target === layer || layer.contains(target)) { continue; }
       hasPageMutation = true;
+      unionDirtyRect(elementOf(target));
       if (r.type === 'childList') {
         var addedEl = hasElementNodes(r.addedNodes);
         var removedEl = hasElementNodes(r.removedNodes);

@@ -19,6 +19,9 @@ protocol PresentationContentSource: AnyObject {
     var currentProjectionPreviewTransform: CGAffineTransform { get }
     /// Called when the external display connects, disconnects, resizes, or changes fill mode.
     func presentationViewportDidChange()
+    /// Optional fast localized patch capture (e.g. animating SVG 3D diagram) that updates only the
+    /// changing sub-rectangle without re-snapshotting the full 1080p page. Return `true` if handled.
+    func capturePresentationPatch(completion: @escaping (LiveMediaOverlayFrame?) -> Void) -> Bool
     /// Captures the visible document content asynchronously on the main thread.
     func capturePresentationFrame(completion: @escaping (UIImage?, CGSize) -> Void)
 }
@@ -29,6 +32,7 @@ extension PresentationContentSource {
     var minimumProjectionCaptureInterval: TimeInterval { 0 }
     var minimumForcedProjectionCaptureInterval: TimeInterval { 0 }
     var currentProjectionPreviewTransform: CGAffineTransform { .identity }
+    func capturePresentationPatch(completion: @escaping (LiveMediaOverlayFrame?) -> Void) -> Bool { false }
 }
 
 /// Adaptive backpressure for external-display frame captures so slow `WKWebView.takeSnapshot`
@@ -167,6 +171,21 @@ enum ProjectionRenderBudget {
     /// settled snapshot instead of one full-screen snapshot per stroke.
     static func inkCoalesceDelay(forZoomScale zoomScale: Double) -> TimeInterval {
         zoomScale > 1.25 ? 0.42 : 0.25
+    }
+
+    /// Capture spacing during active SVG/DOM 3D animations. Localized sub-rect patches snapshot a
+    /// small fraction of the screen so they can run smoothly (~15-22 fps) without stalling AirPlay.
+    static func animationRegionMinimumInterval(averageCaptureDuration avg: TimeInterval,
+                                               zoomScale: Double = 1.0,
+                                               isLocalizedRegion: Bool) -> TimeInterval {
+        if isLocalizedRegion {
+            let duty = avg > 0 ? min(avg / 0.35, 0.50) : 0
+            let base: TimeInterval = zoomScale > 2.2 ? 0.065 : (zoomScale > 1.25 ? 0.055 : 0.045)
+            return max(base, duty)
+        }
+        let duty = avg > 0 ? min(avg / maxDutyCycle, maxIntervalSeconds) : 0
+        let base: TimeInterval = zoomScale > 2.2 ? 0.16 : (zoomScale > 1.25 ? 0.11 : 0.055)
+        return max(base, duty)
     }
 
     static func snapshotWidthPoints(captureWidth: Double, preferredMaxWidth: Double, scale: Double) -> Double {
@@ -316,6 +335,19 @@ enum ProjectedGeometryAid {
     case none
     case compass(CompassState, sweep: CompassSweep?, strokeColor: CGColor)
     case protractor(ProtractorState)
+}
+
+/// Hardware-composited live media patch (streamed 2D/WebGL `<canvas>` or localized SVG region
+/// snapshot) drawn above the cached full-page image and below the native ink/laser overlay.
+struct LiveMediaOverlayFrame {
+    let id: String
+    let image: CGImage
+    /// Bounding rectangle in `captureRect`-point coordinates (origin = top-left of `captureRect`).
+    let rectInCapture: CGRect
+    /// Reference `captureRect.size` matching `rectInCapture`.
+    let sourceSize: CGSize
+    /// Corner radius in `captureRect` points.
+    let cornerRadius: CGFloat
 }
 
 /// Real-time vector ink state mirrored directly onto the external display at 60 fps while drawing,
@@ -526,6 +558,7 @@ final class PresentationCenter: ObservableObject {
             guard isFrozen != oldValue else { return }
             if isFrozen {
                 displayLink?.isPaused = true
+                presenter?.updateLiveMediaOverlays([])
                 presenter?.updateLiveOverlay(.empty)
             } else {
                 updateOverlayVisibility()
@@ -828,6 +861,7 @@ final class PresentationCenter: ObservableObject {
         contentSource = source
         previewTransform = .identity
         presenter?.updatePreviewTransform(.identity)
+        presenter?.updateLiveMediaOverlays([])
         cancelInFlightCapture()
         scanDisplays()
         source.presentationViewportDidChange()
@@ -843,6 +877,7 @@ final class PresentationCenter: ObservableObject {
         contentSource = nil
         previewTransform = .identity
         presenter?.updatePreviewTransform(.identity)
+        presenter?.updateLiveMediaOverlays([])
         cancelInFlightCapture()
         liveOverlay = .empty
         presenter?.updateLiveOverlay(.empty)
@@ -873,6 +908,18 @@ final class PresentationCenter: ObservableObject {
         previewTransform = transform
         guard isShowingContentOnly, !isFrozen else { return }
         presenter?.updatePreviewTransform(transform)
+    }
+
+    /// Pushes hardware-composited live `<canvas>` or localized SVG animation frames directly onto
+    /// the external display without touching `WKWebView.takeSnapshot` on the full page.
+    func updateLiveMediaOverlays(_ frames: [LiveMediaOverlayFrame]) {
+        guard isShowingContentOnly, !isFrozen else {
+            if frames.isEmpty {
+                presenter?.updateLiveMediaOverlays([])
+            }
+            return
+        }
+        presenter?.updateLiveMediaOverlays(frames)
     }
 
     /// Wakes the projection loop immediately to full 24 fps when scrolling, zooming, flipping pages,
@@ -1054,6 +1101,23 @@ final class PresentationCenter: ObservableObject {
             let startedAt = now
             isCapturingFrame = true
             captureStartedAt = startedAt
+            if !force && source.capturePresentationPatch(completion: { [weak self] patch in
+                guard let self else { return }
+                guard self.captureRequestToken == token else { return }
+                let finishedAt = CFAbsoluteTimeGetCurrent()
+                self.isCapturingFrame = false
+                let cd = ProjectionCaptureBackpressure.cooldown(forCaptureDuration: max(0, finishedAt - startedAt))
+                self.nextAllowedCaptureAt = cd > 0 ? (finishedAt + cd) : 0
+                if self.needsFrameCapture && !self.isFrozen {
+                    self.markContentActive()
+                }
+                guard !self.isFrozen, self.isShowingContentOnly else { return }
+                if let patch {
+                    self.presenter?.updateLiveMediaOverlays([patch])
+                }
+            }) {
+                return
+            }
             source.capturePresentationFrame { [weak self] image, size in
                 guard let self else { return }
                 guard self.captureRequestToken == token else { return }
@@ -1147,6 +1211,9 @@ final class PresentationViewController: UIViewController {
 
     private let imageClipContainer = UIView()
     private let imageView = UIImageView()
+    private let liveMediaContainer = CALayer()
+    private var liveMediaLayers: [String: CALayer] = [:]
+    private var lastLiveMediaFrames: [LiveMediaOverlayFrame] = []
     private let overlayContainer = CALayer()
     private let geometryOverlayView = ProjectedGeometryOverlayView()
     private let standbyView = UIView()
@@ -1184,6 +1251,9 @@ final class PresentationViewController: UIViewController {
         imageView.layer.anchorPoint = .zero
         imageView.layer.position = .zero
         imageClipContainer.addSubview(imageView)
+
+        liveMediaContainer.masksToBounds = true
+        view.layer.addSublayer(liveMediaContainer)
 
         overlayContainer.masksToBounds = true
         view.layer.addSublayer(overlayContainer)
@@ -1279,7 +1349,8 @@ final class PresentationViewController: UIViewController {
         updateContentGeometry()
     }
 
-    func show(image: UIImage, sourceSize: CGSize, previewTransform: CGAffineTransform = .identity) {
+    func show(image: UIImage, sourceSize: CGSize, previewTransform: CGAffineTransform = .identity,
+              clearLiveMedia: Bool = true) {
         let sizeChanged = abs(self.sourceSize.width - sourceSize.width) > 0.5
             || abs(self.sourceSize.height - sourceSize.height) > 0.5
         self.sourceSize = sourceSize
@@ -1291,6 +1362,9 @@ final class PresentationViewController: UIViewController {
         CATransaction.setDisableActions(true)
         imageView.image = image
         imageClipContainer.isHidden = false
+        if clearLiveMedia && !lastLiveMediaFrames.isEmpty {
+            clearLiveMediaInTransaction()
+        }
         if geometryChanged {
             updateContentGeometryInTransaction(target: target)
         } else {
@@ -1300,6 +1374,66 @@ final class PresentationViewController: UIViewController {
 
         if geometryChanged {
             applyOverlay()
+        }
+    }
+
+    func updateLiveMediaOverlays(_ frames: [LiveMediaOverlayFrame]) {
+        lastLiveMediaFrames = frames
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        applyLiveMediaInTransaction()
+        CATransaction.commit()
+    }
+
+    private func clearLiveMediaInTransaction() {
+        lastLiveMediaFrames.removeAll()
+        for layer in liveMediaLayers.values {
+            layer.isHidden = true
+            layer.contents = nil
+        }
+    }
+
+    private func applyLiveMediaInTransaction() {
+        guard !lastLiveMediaFrames.isEmpty,
+              liveMediaContainer.bounds.width > 0,
+              liveMediaContainer.bounds.height > 0 else {
+            for layer in liveMediaLayers.values {
+                layer.isHidden = true
+                layer.contents = nil
+            }
+            return
+        }
+        var activeIDs = Set<String>()
+        for frame in lastLiveMediaFrames {
+            guard frame.sourceSize.width > 0, frame.sourceSize.height > 0,
+                  frame.rectInCapture.width > 0.5, frame.rectInCapture.height > 0.5 else { continue }
+            activeIDs.insert(frame.id)
+            let layer: CALayer
+            if let existing = liveMediaLayers[frame.id] {
+                layer = existing
+            } else {
+                let created = CALayer()
+                created.contentsGravity = .resize
+                created.masksToBounds = true
+                liveMediaContainer.addSublayer(created)
+                liveMediaLayers[frame.id] = created
+                layer = created
+            }
+            let sx = liveMediaContainer.bounds.width / frame.sourceSize.width
+            let sy = liveMediaContainer.bounds.height / frame.sourceSize.height
+            layer.frame = CGRect(
+                x: frame.rectInCapture.minX * sx,
+                y: frame.rectInCapture.minY * sy,
+                width: frame.rectInCapture.width * sx,
+                height: frame.rectInCapture.height * sy
+            )
+            layer.cornerRadius = frame.cornerRadius * sx
+            layer.contents = frame.image
+            layer.isHidden = false
+        }
+        for (id, layer) in liveMediaLayers where !activeIDs.contains(id) {
+            layer.isHidden = true
+            layer.contents = nil
         }
     }
 
@@ -1336,6 +1470,8 @@ final class PresentationViewController: UIViewController {
         imageView.layer.bounds = CGRect(origin: .zero, size: target.size)
         imageView.layer.position = .zero
         applyPreviewTransformInTransaction()
+        liveMediaContainer.frame = target
+        applyLiveMediaInTransaction()
         overlayContainer.frame = target
         geometryOverlayView.frame = target
         pendingFillContainer.frame = overlayContainer.bounds

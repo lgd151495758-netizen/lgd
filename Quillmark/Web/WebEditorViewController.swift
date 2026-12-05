@@ -40,10 +40,21 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
     private var scrollSettleWork: DispatchWorkItem?
     private var domRefreshWork: DispatchWorkItem?
     private var inkSettleRefreshWork: DispatchWorkItem?
+    private var canvasSettleRefreshWork: DispatchWorkItem?
     private var webContentCrashCount: Int = 0
     private var lastWebContentCrashAt: CFAbsoluteTime = 0
-    /// Moving average of the synchronous render-server cost of one projection snapshot (seconds).
+    /// Moving average of the synchronous render-server cost of one full-page projection snapshot (seconds).
     private var projectionCaptureCostAverage: TimeInterval = 0
+    /// Moving average of localized animation patch snapshot cost (seconds).
+    private var patchCaptureCostAverage: TimeInterval = 0
+    /// Dedicated background serial queue for zero-main-thread JPEG decoding of streamed 3D `<canvas>` frames.
+    private let canvasDecodeQueue = DispatchQueue(label: "app.quillmark.canvas-stream-decode", qos: .userInteractive)
+    private var canvasDecodeGeneration: UInt64 = 0
+    /// Deadline while live `<canvas>` frames are streaming directly to the external display (suppresses full-page snapshots).
+    private var liveCanvasStreamingUntil: CFAbsoluteTime = 0
+    /// Localized animated SVG/DOM bounding box in document CSS px for fast partial-region snapshots.
+    private var activeDirtyDocRect: CGRect?
+    private var activeDirtyDocRectUntil: CFAbsoluteTime = 0
     /// Deadline until which live HTML animations/3D drags keep continuous projection active;
     /// once elapsed, `prefersContinuousProjectionRefresh` drops to `false` (0 fps idle).
     private var continuousAnimationUntil: CFAbsoluteTime = 0
@@ -192,6 +203,7 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
         scrollSettleWork?.cancel()
         domRefreshWork?.cancel()
         inkSettleRefreshWork?.cancel()
+        canvasSettleRefreshWork?.cancel()
     }
 
     override func viewDidLoad() {
@@ -316,6 +328,7 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
         bridge.onReady = { [weak self] in
             self?.applyGestureRules()
             self?.applyZoomLimits()
+            self?.syncLiveCanvasStreamingState()
             self?.pushStrokes()
             self?.restoreSavedViewportIfNeeded()
         }
@@ -331,10 +344,13 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
             PresentationCenter.shared.requestFrameRefresh()
         }
         bridge.onUserActivity = { [weak self] in
-            self?.handlePageVisualActivity(continuous: false)
+            self?.handlePageVisualActivity(continuous: false, dirtyDocRect: nil)
         }
-        bridge.onPageVisualActivity = { [weak self] continuous in
-            self?.handlePageVisualActivity(continuous: continuous)
+        bridge.onPageVisualActivity = { [weak self] continuous, dirtyDocRect in
+            self?.handlePageVisualActivity(continuous: continuous, dirtyDocRect: dirtyDocRect)
+        }
+        bridge.onCanvasFrames = { [weak self] payloads in
+            self?.handleLiveCanvasFrames(payloads)
         }
         bridge.onImageTapGuarded = {
             NotificationCenter.default.post(
@@ -406,6 +422,7 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
                     }
                     self.updateScratchpadLayout()
                     self.syncGeometryAidTarget()
+                    self.syncLiveCanvasStreamingState()
                     self.pushProjectionPreviewTransform()
                     self.pushPresentationOverlay()
                     PresentationCenter.shared.requestFrameRefresh()
@@ -539,6 +556,9 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
         scrollSettleWork?.cancel()
         domRefreshWork?.cancel()
         inkSettleRefreshWork?.cancel()
+        canvasSettleRefreshWork?.cancel()
+        bridge.setLiveCanvasStreaming(false)
+        clearLiveMediaState()
         scratchpadPanel.canvas.deactivate()
         saveStateNow()
         guard !isManagedByTabDeck else { return }
@@ -556,6 +576,7 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
             applyGestureRules()
             applyZoomLimits()
             PresentationCenter.shared.setContentSource(self)
+            syncLiveCanvasStreamingState()
             pushPresentationOverlay()
         } else {
             inkRecognizer.cancelIfActive()
@@ -572,6 +593,10 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
             domRefreshWork = nil
             inkSettleRefreshWork?.cancel()
             inkSettleRefreshWork = nil
+            canvasSettleRefreshWork?.cancel()
+            canvasSettleRefreshWork = nil
+            bridge.setLiveCanvasStreaming(false)
+            clearLiveMediaState()
             projectedPendingItems.removeAll()
             lastSnapshotViewport = nil
             scratchpadPanel.canvas.deactivate()
@@ -609,6 +634,7 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
             pushPresentationOverlay()
         }
         guard PresentationCenter.shared.isExternalDisplayConnected else { return }
+        clearLiveMediaState()
         if isZoomEvent {
             let cooldown = ProjectionRenderBudget.postZoomSettleDelay(forZoomScale: Double(sv.zoomScale))
             zoomSettleCooldownUntil = max(zoomSettleCooldownUntil, now + cooldown)
@@ -622,24 +648,145 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
         scheduleScrollSettleRefresh()
     }
 
-    private func handlePageVisualActivity(continuous: Bool) {
-        guard isTabActive, PresentationCenter.shared.isExternalDisplayConnected else { return }
-        let now = CFAbsoluteTimeGetCurrent()
-        if continuous {
-            continuousAnimationUntil = max(continuousAnimationUntil, now + 1.2)
-            PresentationCenter.shared.markContentActive()
-            // Capture one crisp settled frame right after the animation/3D drag finishes.
-            scheduleDOMChangeRefresh(delay: 1.28)
-        } else {
-            scheduleDOMChangeRefresh(delay: 0.06)
+    private func syncLiveCanvasStreamingState() {
+        let enabled = isTabActive
+            && PresentationCenter.shared.isShowingContentOnly
+            && !session.isScratchpadOpen
+        bridge.setLiveCanvasStreaming(enabled)
+        if !enabled {
+            clearLiveMediaState()
         }
     }
 
-    private func scheduleDOMChangeRefresh(delay: TimeInterval) {
+    private func clearLiveMediaState() {
+        canvasDecodeGeneration &+= 1
+        liveCanvasStreamingUntil = 0
+        canvasSettleRefreshWork?.cancel()
+        canvasSettleRefreshWork = nil
+        activeDirtyDocRect = nil
+        activeDirtyDocRectUntil = 0
+        PresentationCenter.shared.updateLiveMediaOverlays([])
+    }
+
+    private func handleLiveCanvasFrames(_ payloads: [WebInkBridge.LiveCanvasFramePayload]) {
+        guard isTabActive,
+              PresentationCenter.shared.isShowingContentOnly,
+              !PresentationCenter.shared.isFrozen,
+              !session.isScratchpadOpen else {
+            bridge.ackCanvasFrame()
+            return
+        }
+        let sv = webView.scrollView
+        if sv.isZooming || sv.isZoomBouncing || sv.isDragging || sv.isDecelerating {
+            bridge.ackCanvasFrame()
+            return
+        }
+        let target = presentationViewport.captureRect
+        let captureRect = (target.width > 0 && target.height > 0) ? target : view.bounds
+        let htmlCapture = captureRect.intersection(webView.bounds)
+        guard htmlCapture.width > 1, htmlCapture.height > 1 else {
+            bridge.ackCanvasFrame()
+            return
+        }
+        let transform = viewTransform()
+        let zoom = max(sv.zoomScale, 0.01)
+        let sourceSize = htmlCapture.size
+        let originY = htmlCapture.minY
+        let items: [(id: String, rectInCapture: CGRect, cornerRadius: CGFloat, base64: String)] = payloads.compactMap { p in
+            let viewRect = p.docRect.applying(transform)
+            let rectInCapture = viewRect.offsetBy(dx: 0, dy: -originY)
+            guard rectInCapture.intersects(CGRect(origin: .zero, size: sourceSize)),
+                  rectInCapture.width > 8, rectInCapture.height > 8 else { return nil }
+            return (p.id, rectInCapture, p.cornerRadius * zoom, p.base64JPEG)
+        }
+        guard !items.isEmpty else {
+            bridge.ackCanvasFrame()
+            return
+        }
+
+        liveCanvasStreamingUntil = CFAbsoluteTimeGetCurrent() + 0.30
+        scheduleCanvasSettleRefresh()
+        canvasDecodeGeneration &+= 1
+        let generation = canvasDecodeGeneration
+        canvasDecodeQueue.async { [weak self] in
+            let decoded: [LiveMediaOverlayFrame] = autoreleasepool {
+                items.compactMap { item in
+                    guard let data = Data(base64Encoded: item.base64),
+                          let image = UIImage(data: data),
+                          let cgImage = image.cgImage else { return nil }
+                    return LiveMediaOverlayFrame(
+                        id: item.id,
+                        image: cgImage,
+                        rectInCapture: item.rectInCapture,
+                        sourceSize: sourceSize,
+                        cornerRadius: item.cornerRadius
+                    )
+                }
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.bridge.ackCanvasFrame()
+                guard self.canvasDecodeGeneration == generation,
+                      self.isTabActive,
+                      PresentationCenter.shared.isShowingContentOnly,
+                      !PresentationCenter.shared.isFrozen,
+                      !self.session.isScratchpadOpen,
+                      !decoded.isEmpty else { return }
+                PresentationCenter.shared.updateLiveMediaOverlays(decoded)
+            }
+        }
+    }
+
+    private func scheduleCanvasSettleRefresh() {
+        canvasSettleRefreshWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isTabActive else { return }
+            guard PresentationCenter.shared.isExternalDisplayConnected else { return }
+            if CFAbsoluteTimeGetCurrent() < self.liveCanvasStreamingUntil {
+                self.scheduleCanvasSettleRefresh()
+                return
+            }
+            PresentationCenter.shared.requestFrameRefresh()
+        }
+        canvasSettleRefreshWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.34, execute: work)
+    }
+
+    private func handlePageVisualActivity(continuous: Bool, dirtyDocRect: CGRect?) {
+        guard isTabActive, PresentationCenter.shared.isExternalDisplayConnected else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        if let rect = dirtyDocRect {
+            if now < activeDirtyDocRectUntil, let existing = activeDirtyDocRect {
+                activeDirtyDocRect = existing.union(rect)
+            } else {
+                activeDirtyDocRect = rect
+            }
+            activeDirtyDocRectUntil = now + 0.9
+        }
+        // While live <canvas> streaming is actively updating the TV at 30 fps, avoid firing redundant
+        // full-page snapshots; `scheduleCanvasSettleRefresh()` delivers the crisp settled frame.
+        if lastSnapshotViewport != nil && now < liveCanvasStreamingUntil {
+            return
+        }
+        if continuous {
+            continuousAnimationUntil = max(continuousAnimationUntil, now + 1.1)
+            PresentationCenter.shared.markContentActive()
+            // Capture one crisp full-page settled frame right after the SVG/DOM animation finishes.
+            scheduleDOMChangeRefresh(delay: 1.18, clearDirtyRegion: true)
+        } else {
+            scheduleDOMChangeRefresh(delay: 0.06, clearDirtyRegion: true)
+        }
+    }
+
+    private func scheduleDOMChangeRefresh(delay: TimeInterval, clearDirtyRegion: Bool = false) {
         domRefreshWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.isTabActive else { return }
             guard PresentationCenter.shared.isExternalDisplayConnected else { return }
+            if clearDirtyRegion {
+                self.activeDirtyDocRect = nil
+                self.activeDirtyDocRectUntil = 0
+            }
             PresentationCenter.shared.requestFrameRefresh()
         }
         domRefreshWork = work
@@ -858,11 +1005,13 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         PresentationCenter.shared.cancelInFlightCapture()
         projectionCaptureCostAverage = 0
+        patchCaptureCostAverage = 0
         continuousAnimationUntil = 0
         zoomSettleCooldownUntil = 0
         lastObservedZoomScale = 1.0
         lastSnapshotViewport = nil
         projectedPendingItems.removeAll()
+        clearLiveMediaState()
         domRefreshWork?.cancel()
         domRefreshWork = nil
         inkSettleRefreshWork?.cancel()
@@ -3162,7 +3311,13 @@ extension WebEditorViewController: PresentationContentSource {
         if sv.isZooming || sv.isZoomBouncing {
             return true
         }
-        if CFAbsoluteTimeGetCurrent() < zoomSettleCooldownUntil {
+        let now = CFAbsoluteTimeGetCurrent()
+        if now < zoomSettleCooldownUntil {
+            return true
+        }
+        // While live 3D `<canvas>` frames are streaming directly at 30 fps (and we already have a
+        // cached full-page background), suppress redundant full-page `takeSnapshot` calls.
+        if lastSnapshotViewport != nil && now < liveCanvasStreamingUntil {
             return true
         }
         if (sv.isDragging || sv.isDecelerating) && !session.isScratchpadOpen && !needsMotionCatchUpSnapshot() {
@@ -3174,6 +3329,18 @@ extension WebEditorViewController: PresentationContentSource {
         let sv = webView.scrollView
         let zoom = Double(sv.zoomScale)
         let isMoving = sv.isDragging || sv.isDecelerating
+        if !isMoving && prefersContinuousProjectionRefresh {
+            let target = presentationViewport.captureRect
+            let captureRect = (target.width > 0 && target.height > 0) ? target : view.bounds
+            let htmlCapture = captureRect.intersection(webView.bounds)
+            let isLocalized = localizedAnimationCaptureRect(within: htmlCapture) != nil
+            let cost = isLocalized ? patchCaptureCostAverage : projectionCaptureCostAverage
+            return ProjectionRenderBudget.animationRegionMinimumInterval(
+                averageCaptureDuration: cost,
+                zoomScale: zoom,
+                isLocalizedRegion: isLocalized
+            )
+        }
         let base: TimeInterval
         if isMoving {
             base = zoom > 1.35 ? 0.65 : 0.28
@@ -3198,6 +3365,73 @@ extension WebEditorViewController: PresentationContentSource {
             return .identity
         }
         return ProjectionViewportPreview.transformInCapturePoints(from: captured, to: live)
+    }
+
+    private func localizedAnimationCaptureRect(within htmlCapture: CGRect) -> CGRect? {
+        guard !session.isScratchpadOpen,
+              lastSnapshotViewport != nil,
+              CFAbsoluteTimeGetCurrent() < activeDirtyDocRectUntil,
+              let docRect = activeDirtyDocRect else {
+            return nil
+        }
+        let viewRect = docRect.applying(viewTransform()).insetBy(dx: -6, dy: -6)
+        let clipped = viewRect.intersection(htmlCapture)
+        guard clipped.width >= 32, clipped.height >= 32 else { return nil }
+        let fullArea = htmlCapture.width * htmlCapture.height
+        guard fullArea > 1, (clipped.width * clipped.height) <= fullArea * 0.68 else {
+            return nil
+        }
+        return clipped
+    }
+
+    func capturePresentationPatch(completion: @escaping (LiveMediaOverlayFrame?) -> Void) -> Bool {
+        guard !shouldDeferProjectionCapture,
+              prefersContinuousProjectionRefresh,
+              CFAbsoluteTimeGetCurrent() >= liveCanvasStreamingUntil else {
+            return false
+        }
+        let target = presentationViewport.captureRect
+        let captureRect = (target.width > 0 && target.height > 0) ? target : view.bounds
+        let htmlCapture = captureRect.intersection(webView.bounds)
+        guard htmlCapture.width > 1, htmlCapture.height > 1,
+              let regionRect = localizedAnimationCaptureRect(within: htmlCapture) else {
+            return false
+        }
+        let config = WKSnapshotConfiguration()
+        config.rect = regionRect
+        let center = PresentationCenter.shared
+        let scale = ProjectionRenderBudget.snapshotWidthScale(
+            averageCaptureDuration: patchCaptureCostAverage,
+            isMoving: true,
+            memoryPressure: center.isUnderMemoryPressure,
+            zoomScale: Double(webView.scrollView.zoomScale)
+        )
+        let targetWidth = min(Double(regionRect.width), max(320, min(640, Double(regionRect.width) * scale)))
+        config.snapshotWidth = NSNumber(value: targetWidth)
+        config.afterScreenUpdates = false
+        let rectInCapture = regionRect.offsetBy(dx: -htmlCapture.minX, dy: -htmlCapture.minY)
+        let sourceSize = htmlCapture.size
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        webView.takeSnapshot(with: config) { [weak self] image, _ in
+            if let self {
+                self.patchCaptureCostAverage = ProjectionRenderBudget.updatedAverage(
+                    self.patchCaptureCostAverage,
+                    sample: CFAbsoluteTimeGetCurrent() - startedAt
+                )
+            }
+            guard let cg = image?.cgImage else {
+                completion(nil)
+                return
+            }
+            completion(LiveMediaOverlayFrame(
+                id: "__dirty_region__",
+                image: cg,
+                rectInCapture: rectInCapture,
+                sourceSize: sourceSize,
+                cornerRadius: 0
+            ))
+        }
+        return true
     }
 
     private func currentViewportSnapshot() -> ProjectionViewportSnapshot? {
@@ -3239,7 +3473,7 @@ extension WebEditorViewController: PresentationContentSource {
         let sv = webView.scrollView
         let scale = ProjectionRenderBudget.snapshotWidthScale(
             averageCaptureDuration: projectionCaptureCostAverage,
-            isMoving: sv.isDragging || sv.isDecelerating,
+            isMoving: sv.isDragging || sv.isDecelerating || prefersContinuousProjectionRefresh,
             memoryPressure: center.isUnderMemoryPressure,
             zoomScale: Double(sv.zoomScale)
         )
@@ -3253,6 +3487,7 @@ extension WebEditorViewController: PresentationContentSource {
     func presentationViewportDidChange() {
         applyZoomLimits()
         updatePresentationViewport(focusY: nil)
+        syncLiveCanvasStreamingState()
         if !PresentationCenter.shared.isExternalDisplayConnected {
             lastSnapshotViewport = nil
             projectedPendingItems.removeAll()

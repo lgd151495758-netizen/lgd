@@ -358,9 +358,9 @@ final class WebLiveTests: XCTestCase {
     }
 
     func testEventDrivenPageDirtyTracksDOMMutationsAndRAFWithoutBreakingCancel() async throws {
-        var events: [Bool] = []
-        bridge.onPageVisualActivity = { continuous in
-            events.append(continuous)
+        var events: [(continuous: Bool, rect: CGRect?)] = []
+        bridge.onPageVisualActivity = { continuous, rect in
+            events.append((continuous, rect))
         }
         // Let any initial load notifications drain before asserting.
         try await Task.sleep(nanoseconds: 250_000_000)
@@ -371,20 +371,22 @@ final class WebLiveTests: XCTestCase {
         try await Task.sleep(nanoseconds: 180_000_000)
         XCTAssertTrue(events.isEmpty, "plain scroll must not emit pageDirty")
 
-        // 2. Real DOM mutation (e.g. expanding an answer card) emits a non-continuous dirty event.
+        // 2. Real DOM mutation (e.g. expanding an answer card) emits a non-continuous dirty event with bounding rect.
         try await run("document.getElementById('top').style.height = '240px';")
-        let domDirty = await waitUntil { events.contains(false) }
+        let domDirty = await waitUntil { events.contains(where: { !$0.continuous }) }
         XCTAssertTrue(domDirty, "DOM mutation must notify WebInkBridge.onPageVisualActivity(false)")
+        XCTAssertNotNil(events.first(where: { !$0.continuous })?.rect,
+                        "DOM mutation should include localized dirty bounding rect for partial snapshots")
 
         // 3. Page requestAnimationFrame emits continuous=true AND preserves cancelAnimationFrame handles.
-        try await Task.sleep(nanoseconds: 260_000_000)
+        try await Task.sleep(nanoseconds: 220_000_000)
         events.removeAll()
         try await run("""
         window.__qmTestRafFired = false;
         var h = window.requestAnimationFrame(function () { window.__qmTestRafFired = true; });
         window.cancelAnimationFrame(h);
         """)
-        let rafDirty = await waitUntil { events.contains(true) }
+        let rafDirty = await waitUntil { events.contains(where: { $0.continuous }) }
         XCTAssertTrue(rafDirty, "requestAnimationFrame must notify WebInkBridge.onPageVisualActivity(true)")
         try await Task.sleep(nanoseconds: 100_000_000)
         let rawFired = try await bridge.webView.callAsyncJavaScript(
@@ -393,5 +395,73 @@ final class WebLiveTests: XCTestCase {
         ) as? Bool
         let fired = try XCTUnwrap(rawFired)
         XCTAssertFalse(fired, "wrapping requestAnimationFrame must preserve cancelAnimationFrame handle semantics")
+    }
+
+    func testLiveCanvasStreamingDeliversDecodedFramesWithBackpressureAckAndStopsWhenDisabled() async throws {
+        let canvasHTML = """
+        <!doctype html><html><head><meta charset="utf-8"><style>
+        body { margin: 0; background: #fff; }
+        #c3d { width: 320px; height: 200px; display: block; border-radius: 10px; }
+        </style></head><body>
+        <canvas id="c3d" width="640" height="400"></canvas>
+        </body></html>
+        """
+        try await load(canvasHTML)
+
+        var received: [[WebInkBridge.LiveCanvasFramePayload]] = []
+        bridge.onCanvasFrames = { [weak self] payloads in
+            received.append(payloads)
+            self?.bridge.ackCanvasFrame()
+        }
+
+        // 1. Streaming disabled by default (zero overhead when not projecting).
+        try await run("""
+        var c = document.getElementById('c3d');
+        var ctx = c.getContext('2d');
+        ctx.clearRect(0, 0, 640, 400);
+        ctx.fillStyle = '#e11d48';
+        ctx.fillRect(0, 0, 640, 400);
+        """)
+        try await Task.sleep(nanoseconds: 140_000_000)
+        XCTAssertTrue(received.isEmpty, "canvas streaming must stay idle until enabled for external display")
+
+        // 2. Enable streaming -> drawing triggers a valid decodable JPEG payload with exact rect & radius.
+        bridge.setLiveCanvasStreaming(true)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        try await run("""
+        var c = document.getElementById('c3d');
+        var ctx = c.getContext('2d');
+        ctx.clearRect(0, 0, 640, 400);
+        ctx.fillStyle = '#2563eb';
+        ctx.fillRect(0, 0, 640, 400);
+        """)
+        let gotFirst = await waitUntil { !received.isEmpty }
+        XCTAssertTrue(gotFirst, "drawing to <canvas> while streaming is enabled must emit a live frame")
+        let firstFrame = try XCTUnwrap(received.first?.first)
+        XCTAssertEqual(firstFrame.docRect.width, 320, accuracy: 2)
+        XCTAssertEqual(firstFrame.docRect.height, 200, accuracy: 2)
+        XCTAssertEqual(firstFrame.cornerRadius, 10, accuracy: 1)
+        let jpegData = try XCTUnwrap(Data(base64Encoded: firstFrame.base64JPEG))
+        let decoded = try XCTUnwrap(UIImage(data: jpegData)?.cgImage)
+        XCTAssertGreaterThan(decoded.width, 100)
+        XCTAssertLessThanOrEqual(decoded.width, 720)
+
+        // Internal scratch canvas must never self-trigger an infinite stream loop.
+        let countAfterFirst = received.count
+        try await Task.sleep(nanoseconds: 180_000_000)
+        XCTAssertEqual(received.count, countAfterFirst, "internal scratch canvas must not self-trigger extra frames")
+
+        // 3. Disabling streaming stops further canvas frames immediately.
+        bridge.setLiveCanvasStreaming(false)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        let beforeDisabledDraw = received.count
+        try await run("""
+        var c = document.getElementById('c3d');
+        var ctx = c.getContext('2d');
+        ctx.fillStyle = '#16a34a';
+        ctx.fillRect(0, 0, 640, 400);
+        """)
+        try await Task.sleep(nanoseconds: 140_000_000)
+        XCTAssertEqual(received.count, beforeDisabledDraw, "disabling streaming must stop live canvas frames")
     }
 }

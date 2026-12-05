@@ -15,16 +15,30 @@ final class WebInkBridge: NSObject, WKScriptMessageHandler {
         var origin: CGPoint
     }
 
+    struct LiveCanvasFramePayload {
+        let id: String
+        /// Canvas bounding box in document CSS px.
+        let docRect: CGRect
+        /// CSS border-radius in document CSS px.
+        let cornerRadius: CGFloat
+        /// Base64-encoded JPEG bytes ready for background decoding.
+        let base64JPEG: String
+    }
+
     let webView: WKWebView
     private(set) var isReady = false
     private(set) var placements: [UUID: Placement] = [:]
+    private var liveCanvasStreamingEnabled = false
     var onReady: (() -> Void)?
     var onPlacementsChanged: (() -> Void)?
     var onToggleTape: ((UUID) -> Void)?
     var onUserActivity: (() -> Void)?
     /// Fired when the live DOM, CSS animations, `<video>`, or page `requestAnimationFrame`
-    /// indicates actual visual changes (`continuous == true` during active animations/3D drags).
-    var onPageVisualActivity: ((_ continuous: Bool) -> Void)?
+    /// indicates actual visual changes (`continuous == true` during active animations/3D drags;
+    /// optional `dirtyDocRect` gives the localized animated SVG/DOM bounding box in CSS px).
+    var onPageVisualActivity: ((_ continuous: Bool, _ dirtyDocRect: CGRect?) -> Void)?
+    /// Fired at up to 30 fps while an HTML `<canvas>` (2D/WebGL 3D model) renders live frames.
+    var onCanvasFrames: (([LiveCanvasFramePayload]) -> Void)?
     var onImageTapGuarded: (() -> Void)?
 
     /// What the page currently shows, to send only differences.
@@ -224,6 +238,22 @@ final class WebInkBridge: NSObject, WKScriptMessageHandler {
         return dict
     }
 
+    // MARK: Live Canvas Streaming Control
+
+    func setLiveCanvasStreaming(_ enabled: Bool) {
+        liveCanvasStreamingEnabled = enabled
+        guard isReady else { return }
+        let js = enabled
+            ? "if (window.__qm) { window.__qm.setLiveCanvasStreaming(true); }"
+            : "if (window.__qm) { window.__qm.setLiveCanvasStreaming(false); }"
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    func ackCanvasFrame() {
+        guard isReady, liveCanvasStreamingEnabled else { return }
+        webView.evaluateJavaScript("if (window.__qm) { window.__qm.ackCanvasFrame(); }", completionHandler: nil)
+    }
+
     // MARK: WKScriptMessageHandler
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -238,6 +268,9 @@ final class WebInkBridge: NSObject, WKScriptMessageHandler {
             rendered.removeAll()
             renderedOrder.removeAll()
             placements.removeAll()
+            if liveCanvasStreamingEnabled {
+                setLiveCanvasStreaming(true)
+            }
             onReady?()
         case "layout":
             guard let strokes = body["strokes"] as? [String: Any] else { return }
@@ -257,7 +290,39 @@ final class WebInkBridge: NSObject, WKScriptMessageHandler {
             onUserActivity?()
         case "pageDirty":
             let continuous = (body["continuous"] as? Bool) ?? ((body["continuous"] as? NSNumber)?.boolValue ?? false)
-            onPageVisualActivity?(continuous)
+            var dirtyRect: CGRect?
+            if let r = body["rect"] as? [String: Any],
+               let x = (r["x"] as? NSNumber)?.doubleValue,
+               let y = (r["y"] as? NSNumber)?.doubleValue,
+               let w = (r["w"] as? NSNumber)?.doubleValue,
+               let h = (r["h"] as? NSNumber)?.doubleValue,
+               w > 1, h > 1 {
+                dirtyRect = CGRect(x: x, y: y, width: w, height: h)
+            }
+            onPageVisualActivity?(continuous, dirtyRect)
+        case "canvasFrames":
+            guard let rawFrames = body["frames"] as? [[String: Any]], !rawFrames.isEmpty else { return }
+            var payloads: [LiveCanvasFramePayload] = []
+            payloads.reserveCapacity(rawFrames.count)
+            for item in rawFrames {
+                guard let id = item["id"] as? String,
+                      let data = item["data"] as? String, !data.isEmpty,
+                      let x = (item["x"] as? NSNumber)?.doubleValue,
+                      let y = (item["y"] as? NSNumber)?.doubleValue,
+                      let w = (item["w"] as? NSNumber)?.doubleValue,
+                      let h = (item["h"] as? NSNumber)?.doubleValue,
+                      w > 1, h > 1 else { continue }
+                let radius = (item["r"] as? NSNumber)?.doubleValue ?? 0
+                payloads.append(LiveCanvasFramePayload(
+                    id: id,
+                    docRect: CGRect(x: x, y: y, width: w, height: h),
+                    cornerRadius: CGFloat(max(0, radius)),
+                    base64JPEG: data
+                ))
+            }
+            if !payloads.isEmpty {
+                onCanvasFrames?(payloads)
+            }
         case "imageTapGuarded":
             onImageTapGuarded?()
         default:

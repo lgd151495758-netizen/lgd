@@ -831,6 +831,18 @@ final class EfficiencyAndStabilityTests: XCTestCase {
                           ProjectionRenderBudget.postZoomSettleDelay(forZoomScale: 2.8))
         XCTAssertGreaterThan(ProjectionRenderBudget.inkCoalesceDelay(forZoomScale: 2.0),
                              ProjectionRenderBudget.inkCoalesceDelay(forZoomScale: 1.0))
+        // Localized SVG/DOM 3D animation patches run significantly faster than full-screen zoomed snapshots.
+        XCTAssertLessThanOrEqual(
+            ProjectionRenderBudget.animationRegionMinimumInterval(
+                averageCaptureDuration: 0.015, zoomScale: 2.8, isLocalizedRegion: true
+            ), 0.07
+        )
+        XCTAssertLessThan(
+            ProjectionRenderBudget.animationRegionMinimumInterval(
+                averageCaptureDuration: 0.015, zoomScale: 2.8, isLocalizedRegion: true
+            ),
+            ProjectionRenderBudget.minimumInterval(averageCaptureDuration: 0.015, zoomScale: 2.8)
+        )
         XCTAssertLessThanOrEqual(WebInkBridge.maxProjectionZoomScale, WebInkBridge.maxAllowedZoomScale)
         XCTAssertGreaterThanOrEqual(WebInkBridge.maxProjectionZoomScale, 2.5)
 
