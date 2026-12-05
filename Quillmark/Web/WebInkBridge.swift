@@ -28,6 +28,7 @@ final class WebInkBridge: NSObject, WKScriptMessageHandler {
     let webView: WKWebView
     private(set) var isReady = false
     private(set) var placements: [UUID: Placement] = [:]
+    private(set) var pageBackgroundColor: UIColor = .white
     private var liveCanvasStreamingEnabled = false
     var onReady: (() -> Void)?
     var onPlacementsChanged: (() -> Void)?
@@ -109,6 +110,7 @@ final class WebInkBridge: NSObject, WKScriptMessageHandler {
         rendered.removeAll()
         renderedOrder.removeAll()
         placements.removeAll()
+        pageBackgroundColor = .white
         for done in queued { done() }
     }
 
@@ -268,6 +270,11 @@ final class WebInkBridge: NSObject, WKScriptMessageHandler {
             rendered.removeAll()
             renderedOrder.removeAll()
             placements.removeAll()
+            if let rawBg = body["bg"] as? String, let parsed = Self.parseOpaqueCSSColor(rawBg) {
+                pageBackgroundColor = parsed
+            } else {
+                pageBackgroundColor = .white
+            }
             if liveCanvasStreamingEnabled {
                 setLiveCanvasStreaming(true)
             }
@@ -328,6 +335,47 @@ final class WebInkBridge: NSObject, WKScriptMessageHandler {
         default:
             break
         }
+    }
+
+    /// Parses CSS `rgb(r, g, b)` / `rgba(r, g, b, a)` / `#rrggbb` computed background strings into
+    /// an opaque `UIColor` so uncovered scroll edges match dark or tinted HTML pages cleanly.
+    static func parseOpaqueCSSColor(_ css: String) -> UIColor? {
+        let trimmed = css.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.hasPrefix("#") {
+            let hex = String(trimmed.dropFirst())
+            if hex.count == 6, let val = UInt32(hex, radix: 16) {
+                let r = CGFloat((val >> 16) & 0xFF) / 255.0
+                let g = CGFloat((val >> 8) & 0xFF) / 255.0
+                let b = CGFloat(val & 0xFF) / 255.0
+                return UIColor(red: r, green: g, blue: b, alpha: 1.0)
+            }
+            if hex.count == 3, let val = UInt32(hex, radix: 16) {
+                let r = CGFloat(((val >> 8) & 0xF) * 17) / 255.0
+                let g = CGFloat(((val >> 4) & 0xF) * 17) / 255.0
+                let b = CGFloat((val & 0xF) * 17) / 255.0
+                return UIColor(red: r, green: g, blue: b, alpha: 1.0)
+            }
+            return nil
+        }
+        guard (trimmed.hasPrefix("rgb(") || trimmed.hasPrefix("rgba(")),
+              let open = trimmed.firstIndex(of: "("),
+              let close = trimmed.lastIndex(of: ")"),
+              open < close else {
+            return nil
+        }
+        let inner = trimmed[trimmed.index(after: open)..<close]
+        let parts = inner
+            .replacingOccurrences(of: "/", with: " ")
+            .split { $0 == "," || $0 == " " }
+            .compactMap { Double($0) }
+        guard parts.count >= 3 else { return nil }
+        if parts.count >= 4, parts[3] < 0.05 {
+            return nil
+        }
+        let r = CGFloat(min(max(parts[0], 0), 255)) / 255.0
+        let g = CGFloat(min(max(parts[1], 0), 255)) / 255.0
+        let b = CGFloat(min(max(parts[2], 0), 255)) / 255.0
+        return UIColor(red: r, green: g, blue: b, alpha: 1.0)
     }
 }
 

@@ -464,4 +464,54 @@ final class WebLiveTests: XCTestCase {
         try await Task.sleep(nanoseconds: 140_000_000)
         XCTAssertEqual(received.count, beforeDisabledDraw, "disabling streaming must stop live canvas frames")
     }
+
+    func testScrollSuppressesWastedCanvasStreamingAndReportsPageBackground() async throws {
+        let darkHTML = """
+        <!doctype html><html style="background:#1e293b"><head><meta charset="utf-8"><style>
+        body { margin: 0; background: transparent; height: 2400px; }
+        #c3d { width: 300px; height: 180px; display: block; }
+        </style></head><body>
+        <canvas id="c3d" width="600" height="360"></canvas>
+        </body></html>
+        """
+        try await load(darkHTML)
+
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        XCTAssertTrue(bridge.pageBackgroundColor.getRed(&r, green: &g, blue: &b, alpha: &a))
+        XCTAssertEqual(r, 30.0 / 255.0, accuracy: 0.02, "pageBackgroundColor should fall back to html root background")
+        XCTAssertEqual(g, 41.0 / 255.0, accuracy: 0.02)
+        XCTAssertEqual(b, 59.0 / 255.0, accuracy: 0.02)
+
+        var receivedCount = 0
+        bridge.onCanvasFrames = { [weak self] _ in
+            receivedCount += 1
+            self?.bridge.ackCanvasFrame()
+        }
+        bridge.setLiveCanvasStreaming(true)
+        try await Task.sleep(nanoseconds: 60_000_000)
+
+        // Active scrolling suppresses synchronous main-thread canvas JPEG encoding (e.g. IntersectionObserver lazy init).
+        try await run("""
+        document.dispatchEvent(new Event('scroll'));
+        var c = document.getElementById('c3d');
+        var ctx = c.getContext('2d');
+        ctx.clearRect(0, 0, 600, 360);
+        ctx.fillStyle = '#38bdf8';
+        ctx.fillRect(0, 0, 600, 360);
+        """)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(receivedCount, 0, "scroll-time canvas draws must skip main-thread JPEG encoding")
+
+        // Grabbing the <canvas> immediately clears scroll suppression so 3D dragging streams right away.
+        try await run("""
+        var c = document.getElementById('c3d');
+        document.dispatchEvent(new Event('scroll'));
+        c.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch' }));
+        var ctx = c.getContext('2d');
+        ctx.fillStyle = '#f59e0b';
+        ctx.fillRect(0, 0, 600, 360);
+        """)
+        let resumed = await waitUntil { receivedCount >= 1 }
+        XCTAssertTrue(resumed, "touching a 3D canvas must immediately resume live canvas streaming")
+    }
 }

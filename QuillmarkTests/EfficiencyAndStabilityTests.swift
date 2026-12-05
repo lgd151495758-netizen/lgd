@@ -929,4 +929,148 @@ final class EfficiencyAndStabilityTests: XCTestCase {
         XCTAssertEqual(deck.liveControllerCount, 1, "sync must not rebuild hibernated tabs while projecting")
         deck.teardownAllTabs()
     }
+
+    // MARK: 17. Smooth HTML Scroll Motion Budget, Multi-Tile Backdrop Cache & CSS Color Parsing
+
+    @MainActor
+    func testScrollMotionBudgetCombinedCoverageAndBackdropTileCache() throws {
+        // 1. Fast 1x HTML scroll with uncovered edge refreshes briskly (~15-18 fps), while heavy or
+        //    zoomed pages automatically slow to stay within AirPlay render-server duty cycle.
+        let fast1x = ProjectionRenderBudget.scrollMotionMinimumInterval(
+            averageCaptureDuration: 0.018, zoomScale: 1.0, hasUncoveredEdge: true, memoryPressure: false
+        )
+        XCTAssertLessThanOrEqual(fast1x, 0.065, "fast 1x HTML scroll must refresh smoothly without large white gaps")
+
+        let heavy1x = ProjectionRenderBudget.scrollMotionMinimumInterval(
+            averageCaptureDuration: 0.080, zoomScale: 1.0, hasUncoveredEdge: true, memoryPressure: false
+        )
+        XCTAssertGreaterThanOrEqual(heavy1x, 0.22, "heavy pages must still obey render-server duty cycle")
+
+        let zoomed = ProjectionRenderBudget.scrollMotionMinimumInterval(
+            averageCaptureDuration: 0.030, zoomScale: 1.8, hasUncoveredEdge: true, memoryPressure: false
+        )
+        XCTAssertLessThanOrEqual(zoomed, 0.15)
+        XCTAssertGreaterThan(zoomed, fast1x)
+
+        let deepZoom = ProjectionRenderBudget.scrollMotionMinimumInterval(
+            averageCaptureDuration: 0.030, zoomScale: 2.8, hasUncoveredEdge: true, memoryPressure: false
+        )
+        XCTAssertGreaterThanOrEqual(deepZoom, 0.24)
+
+        let cachedBackScroll = ProjectionRenderBudget.scrollMotionMinimumInterval(
+            averageCaptureDuration: 0.018, zoomScale: 1.0, hasUncoveredEdge: false, memoryPressure: false
+        )
+        XCTAssertGreaterThanOrEqual(cachedBackScroll, 0.18, "cached scroll backdrop needs only gentle refresh")
+
+        let pressured = ProjectionRenderBudget.scrollMotionMinimumInterval(
+            averageCaptureDuration: 0.018, zoomScale: 1.0, hasUncoveredEdge: true, memoryPressure: true
+        )
+        XCTAssertGreaterThanOrEqual(pressured, 0.26)
+
+        XCTAssertLessThanOrEqual(
+            ProjectionRenderBudget.scrollMotionSnapshotWidthScale(
+                averageCaptureDuration: 0.015, memoryPressure: false, zoomScale: 1.0
+            ), 0.58
+        )
+        XCTAssertLessThanOrEqual(
+            ProjectionRenderBudget.scrollMotionSnapshotWidthScale(
+                averageCaptureDuration: 0.015, memoryPressure: false, zoomScale: 2.8
+            ), 0.50
+        )
+
+        // 2. Combined coverage accurately computes union of primary + cached backdrop tiles (1D & 2D).
+        let rect = CGRect(x: 0, y: 0, width: 1000, height: 500)
+        let tile0 = ProjectionViewportSnapshot(contentOffset: CGPoint(x: 0, y: 0), zoomScale: 1.0, captureRect: rect)
+        let tile300 = ProjectionViewportSnapshot(contentOffset: CGPoint(x: 0, y: 300), zoomScale: 1.0, captureRect: rect)
+        let tile600 = ProjectionViewportSnapshot(contentOffset: CGPoint(x: 0, y: 600), zoomScale: 1.0, captureRect: rect)
+
+        // Scrolling back to y=150 between tile0 (0..500) and tile300 (300..800) yields 100% coverage!
+        let live150 = ProjectionViewportSnapshot(contentOffset: CGPoint(x: 0, y: 150), zoomScale: 1.0, captureRect: rect)
+        XCTAssertEqual(ProjectionViewportPreview.coverageRatio(from: tile300, to: live150), 0.70, accuracy: 0.001)
+        XCTAssertEqual(ProjectionViewportPreview.combinedCoverageRatio(from: [tile300, tile0], to: live150), 1.0, accuracy: 0.001)
+
+        // Disjoint tiles (0..500 and 600..1100) viewed at y=300 (300..800) cover [300..500] + [600..800] = 80%.
+        let live300 = ProjectionViewportSnapshot(contentOffset: CGPoint(x: 0, y: 300), zoomScale: 1.0, captureRect: rect)
+        XCTAssertEqual(ProjectionViewportPreview.combinedCoverageRatio(from: [tile0, tile600], to: live300), 0.80, accuracy: 0.001)
+
+        // 2D zoomed overlapping tiles: left half [0..500] + bottom-right quadrant [500..1000, 250..500] = 75%.
+        let leftTile = ProjectionViewportSnapshot(contentOffset: CGPoint(x: 0, y: 0), zoomScale: 2.0, captureRect: rect)
+        let bottomRightTile = ProjectionViewportSnapshot(contentOffset: CGPoint(x: 1000, y: 250), zoomScale: 2.0, captureRect: rect)
+        let live2D = ProjectionViewportSnapshot(contentOffset: CGPoint(x: 500, y: 0), zoomScale: 2.0, captureRect: rect)
+        XCTAssertEqual(ProjectionViewportPreview.combinedCoverageRatio(from: [leftTile, bottomRightTile], to: live2D), 0.75, accuracy: 0.001)
+
+        // 3. Scroll backdrop policy deduplicates near-identical offsets, evicts farthest tile, and honors RAM pressure.
+        XCTAssertEqual(ProjectionScrollBackdropPolicy.maxTileCount(zoomScale: 1.0, memoryPressure: false),
+                       ProjectionScrollBackdropPolicy.maxTilesNormal)
+        XCTAssertEqual(ProjectionScrollBackdropPolicy.maxTileCount(zoomScale: 1.8, memoryPressure: false),
+                       ProjectionScrollBackdropPolicy.maxTilesZoomed)
+        XCTAssertEqual(ProjectionScrollBackdropPolicy.maxTileCount(zoomScale: 1.0, memoryPressure: true), 0)
+
+        var entries: [(viewport: ProjectionViewportSnapshot, payload: Int)] = []
+        let offsets: [CGFloat] = [0, 40, 400, 800, 1200] // 40 replaces 0 as a near-duplicate (< 22% of 500)
+        let liveNear1200 = ProjectionViewportSnapshot(contentOffset: CGPoint(x: 0, y: 1200), zoomScale: 1.0, captureRect: rect)
+        for (idx, y) in offsets.enumerated() {
+            let vp = ProjectionViewportSnapshot(contentOffset: CGPoint(x: 0, y: y), zoomScale: 1.0, captureRect: rect)
+            entries = ProjectionScrollBackdropPolicy.updatedEntries(
+                entries, adding: (vp, idx), relativeTo: liveNear1200, maxCount: 3
+            )
+        }
+        XCTAssertEqual(entries.count, 3)
+        XCTAssertEqual(entries.map { Int($0.viewport.contentOffset.y) }, [400, 800, 1200],
+                       "eviction must drop the farthest tile (y=40) and keep tiles nearest the live viewport")
+
+        // 4. PresentationViewController retains scroll tiles across show() calls and purges cleanly on clearBackdropTiles().
+        let presenter = PresentationViewController()
+        presenter.view.frame = CGRect(x: 0, y: 0, width: 1000, height: 500)
+        presenter.view.layoutIfNeeded()
+        let sampleImage = UIGraphicsImageRenderer(size: CGSize(width: 20, height: 10)).image { ctx in
+            UIColor.systemBlue.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 20, height: 10))
+        }
+        for vp in [tile0, tile300, tile600] {
+            presenter.show(
+                image: sampleImage,
+                sourceSize: rect.size,
+                previewTransform: .identity,
+                capturedViewport: vp,
+                liveViewport: vp,
+                maxBackdropTiles: 4,
+                backdropColor: .white
+            )
+        }
+        XCTAssertEqual(presenter.activeScrollTileViewports.count, 3,
+                       "primary + 2 archived scroll backdrop tiles should be active")
+        presenter.updateLiveViewport(live150, primaryTransform: ProjectionViewportPreview.transformInCapturePoints(from: tile600, to: live150))
+        presenter.clearBackdropTiles()
+        XCTAssertEqual(presenter.activeScrollTileViewports.count, 1,
+                       "clearBackdropTiles must purge older tiles while keeping the current primary frame")
+        // After invalidation (e.g. DOM mutation), the pre-mutation primary must NOT be archived on the next scroll frame.
+        let tile900 = ProjectionViewportSnapshot(contentOffset: CGPoint(x: 0, y: 900), zoomScale: 1.0, captureRect: rect)
+        presenter.show(
+            image: sampleImage,
+            sourceSize: rect.size,
+            previewTransform: .identity,
+            capturedViewport: tile900,
+            liveViewport: tile900,
+            maxBackdropTiles: 4,
+            backdropColor: .white
+        )
+        XCTAssertEqual(presenter.activeScrollTileViewports.count, 1,
+                       "invalidated primary frame must not be archived into scroll backdrop on subsequent scroll")
+        presenter.resetScrollBackdropState()
+        XCTAssertTrue(presenter.activeScrollTileViewports.isEmpty,
+                      "resetScrollBackdropState must clear both primary and backdrop viewports on tab switch")
+
+        // 5. CSS background color parsing for HTML backdrop matching.
+        let parsedHex = try XCTUnwrap(WebInkBridge.parseOpaqueCSSColor("#1e293b"))
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        XCTAssertTrue(parsedHex.getRed(&r, green: &g, blue: &b, alpha: &a))
+        XCTAssertEqual(r, 30.0 / 255.0, accuracy: 0.01)
+        XCTAssertEqual(g, 41.0 / 255.0, accuracy: 0.01)
+        XCTAssertEqual(b, 59.0 / 255.0, accuracy: 0.01)
+        XCTAssertNotNil(WebInkBridge.parseOpaqueCSSColor("rgb(248, 250, 252)"))
+        XCTAssertNotNil(WebInkBridge.parseOpaqueCSSColor("rgba(15, 23, 42, 0.95)"))
+        XCTAssertNil(WebInkBridge.parseOpaqueCSSColor("rgba(0, 0, 0, 0)"))
+        XCTAssertNil(WebInkBridge.parseOpaqueCSSColor("transparent"))
+    }
 }

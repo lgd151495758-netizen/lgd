@@ -566,6 +566,7 @@
   var canvasFlushTimer = 0;
   var canvasFrameInFlight = false;
   var lastCanvasFrameAt = 0;
+  var suppressCanvasStreamUntil = 0;
   var canvasIdSeq = 0;
   var streamScratchCanvas = null;
   var streamScratchCtx = null;
@@ -652,6 +653,13 @@
       return;
     }
     var now = Date.now();
+    // Skip synchronous main-thread JPEG encoding while the page is actively scrolling
+    // (e.g. IntersectionObserver lazy 3D canvas init); Swift discards scroll-time frames anyway,
+    // and skipping encoding keeps WebKit scrolling & tile rasterization smooth.
+    if (now < suppressCanvasStreamUntil) {
+      dirtyCanvases.clear();
+      return;
+    }
     if (canvasFrameInFlight && (now - lastCanvasFrameAt) < CANVAS_INFLIGHT_WATCHDOG_MS) {
       if (!canvasFlushTimer) {
         canvasFlushTimer = setTimeout(function () {
@@ -763,7 +771,10 @@
     resizeObserver.observe(document.documentElement);
   }
   window.addEventListener('resize', schedule);
-  document.addEventListener('scroll', scheduleThrottled, { capture: true, passive: true });
+  document.addEventListener('scroll', function () {
+    suppressCanvasStreamUntil = Date.now() + 140;
+    scheduleThrottled();
+  }, { capture: true, passive: true });
   document.addEventListener('load', function () {
     schedule();
     notifyPageDirty(false);
@@ -808,9 +819,27 @@
   // Prevent WebKit text selection from reacting to Apple Pencil without installing a non-passive
   // `touchstart` listener on `window` (which would disable WebKit's compositor async scroll/pinch).
   window.addEventListener('pointerdown', function (e) {
-    if (e.pointerType === 'pen') { e.preventDefault(); }
+    if (e.pointerType === 'pen') {
+      e.preventDefault();
+      return;
+    }
+    // Immediately re-enable 3D canvas live streaming if the teacher grabs a canvas right after scrolling.
+    var el = elementOf(e.target);
+    if (el && el.tagName === 'CANVAS') {
+      suppressCanvasStreamUntil = 0;
+    }
   }, { passive: false, capture: true });
 
+  function resolvePageBackground() {
+    try {
+      var bodyBg = document.body ? getComputedStyle(document.body).backgroundColor : '';
+      if (bodyBg && bodyBg !== 'transparent' && bodyBg !== 'rgba(0, 0, 0, 0)') { return bodyBg; }
+      var rootBg = document.documentElement ? getComputedStyle(document.documentElement).backgroundColor : '';
+      if (rootBg && rootBg !== 'transparent' && rootBg !== 'rgba(0, 0, 0, 0)') { return rootBg; }
+    } catch (e) { /* ignore */ }
+    return '#ffffff';
+  }
+
   ensureLayer();
-  post({ type: 'ready' });
+  post({ type: 'ready', bg: resolvePageBackground() });
 })();

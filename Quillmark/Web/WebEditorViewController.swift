@@ -55,6 +55,8 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
     /// Localized animated SVG/DOM bounding box in document CSS px for fast partial-region snapshots.
     private var activeDirtyDocRect: CGRect?
     private var activeDirtyDocRectUntil: CFAbsoluteTime = 0
+    /// Tracks whether any live media overlay or decode work is currently active (avoids 60 Hz no-op clears).
+    private var hasActiveLiveMediaState: Bool = false
     /// Deadline until which live HTML animations/3D drags keep continuous projection active;
     /// once elapsed, `prefersContinuousProjectionRefresh` drops to `false` (0 fps idle).
     private var continuousAnimationUntil: CFAbsoluteTime = 0
@@ -417,13 +419,14 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
                     } else {
                         self.clearSelectedShape()
                         self.clearLassoSelection()
+                        PresentationCenter.shared.invalidateScrollBackdrop()
                         self.scratchpadPanel.refreshHeaderState()
                         self.scratchpadPanel.canvas.syncCommittedStrokes()
                     }
                     self.updateScratchpadLayout()
                     self.syncGeometryAidTarget()
                     self.syncLiveCanvasStreamingState()
-                    self.pushProjectionPreviewTransform()
+                    self.pushProjectionLiveViewport()
                     self.pushPresentationOverlay()
                     PresentationCenter.shared.requestFrameRefresh()
                 }
@@ -436,7 +439,7 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
                     guard let self else { return }
                     self.scratchpadPanel.refreshHeaderState()
                     self.updateScratchpadLayout()
-                    self.pushProjectionPreviewTransform()
+                    self.pushProjectionLiveViewport()
                     self.pushPresentationOverlay()
                     PresentationCenter.shared.requestFrameRefresh()
                 }
@@ -474,6 +477,9 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
                 self?.handleScrollOrZoomChanged()
             }
             .store(in: &cancellables)
+        // Observe finger lift on the scroll pan gesture (without touching WKWebView's scrollView.delegate)
+        // so slow drags without momentum trigger the crisp full-resolution settle snapshot immediately.
+        webView.scrollView.panGestureRecognizer.addTarget(self, action: #selector(handleScrollPanGesture(_:)))
 
         applyZoomLimits()
         loadDocument()
@@ -618,6 +624,21 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
         }
     }
 
+    @objc private func handleScrollPanGesture(_ gesture: UIPanGestureRecognizer) {
+        guard isTabActive, PresentationCenter.shared.isExternalDisplayConnected else { return }
+        switch gesture.state {
+        case .ended, .cancelled, .failed:
+            let sv = webView.scrollView
+            if !sv.isDecelerating && !sv.isZooming && !sv.isZoomBouncing {
+                scheduleScrollSettleRefresh(immediateAfterLift: true)
+            } else {
+                scheduleScrollSettleRefresh()
+            }
+        default:
+            break
+        }
+    }
+
     private func handleScrollOrZoomChanged() {
         refreshSelectedShapeOverlay()
         refreshLassoSelectionOverlay()
@@ -634,16 +655,19 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
             pushPresentationOverlay()
         }
         guard PresentationCenter.shared.isExternalDisplayConnected else { return }
-        clearLiveMediaState()
+        if hasActiveLiveMediaState {
+            clearLiveMediaState()
+        }
         if isZoomEvent {
+            PresentationCenter.shared.invalidateScrollBackdrop()
             let cooldown = ProjectionRenderBudget.postZoomSettleDelay(forZoomScale: Double(sv.zoomScale))
             zoomSettleCooldownUntil = max(zoomSettleCooldownUntil, now + cooldown)
             inkSettleRefreshWork?.cancel()
             inkSettleRefreshWork = nil
         }
-        pushProjectionPreviewTransform()
+        pushProjectionLiveViewport()
         if !shouldDeferProjectionCapture && needsMotionCatchUpSnapshot() {
-            PresentationCenter.shared.markContentActive()
+            PresentationCenter.shared.requestMotionCaptureIfReady()
         }
         scheduleScrollSettleRefresh()
     }
@@ -659,6 +683,7 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
     }
 
     private func clearLiveMediaState() {
+        hasActiveLiveMediaState = false
         canvasDecodeGeneration &+= 1
         liveCanvasStreamingUntil = 0
         canvasSettleRefreshWork?.cancel()
@@ -704,6 +729,8 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
             return
         }
 
+        hasActiveLiveMediaState = true
+        PresentationCenter.shared.invalidateScrollBackdrop()
         liveCanvasStreamingUntil = CFAbsoluteTimeGetCurrent() + 0.30
         scheduleCanvasSettleRefresh()
         canvasDecodeGeneration &+= 1
@@ -755,7 +782,16 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
     private func handlePageVisualActivity(continuous: Bool, dirtyDocRect: CGRect?) {
         guard isTabActive, PresentationCenter.shared.isExternalDisplayConnected else { return }
         let now = CFAbsoluteTimeGetCurrent()
+        let sv = webView.scrollView
+        let isScrolling = sv.isDragging || sv.isDecelerating
+        // Any DOM mutation or animation while not scrolling invalidates older scroll backdrop tiles
+        // so stale pre-mutation content can never reappear. Ignore scroll-time IntersectionObserver
+        // VRAM churn so cached tiles keep filling the TV smoothly during back-and-forth scrolling.
+        if !isScrolling {
+            PresentationCenter.shared.invalidateScrollBackdrop()
+        }
         if let rect = dirtyDocRect {
+            hasActiveLiveMediaState = true
             if now < activeDirtyDocRectUntil, let existing = activeDirtyDocRect {
                 activeDirtyDocRect = existing.union(rect)
             } else {
@@ -766,6 +802,11 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
         // While live <canvas> streaming is actively updating the TV at 30 fps, avoid firing redundant
         // full-page snapshots; `scheduleCanvasSettleRefresh()` delivers the crisp settled frame.
         if lastSnapshotViewport != nil && now < liveCanvasStreamingUntil {
+            return
+        }
+        if isScrolling {
+            // Active scroll capture + scroll settle already cover lazy IntersectionObserver renders
+            // without keeping continuous animation polling awake for 1.1 s after scroll stops.
             return
         }
         if continuous {
@@ -816,11 +857,19 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
-    private func scheduleScrollSettleRefresh() {
+    private func scheduleScrollSettleRefresh(immediateAfterLift: Bool = false) {
         scrollSettleWork?.cancel()
         let sv = webView.scrollView
         let remainingCooldown = max(0, zoomSettleCooldownUntil - CFAbsoluteTimeGetCurrent())
-        let baseDelay: TimeInterval = sv.zoomScale > 1.35 ? 0.22 : 0.16
+        let stillMoving = sv.isTracking || sv.isDragging || sv.isDecelerating || sv.isZooming || sv.isZoomBouncing
+        let baseDelay: TimeInterval
+        if immediateAfterLift && !stillMoving {
+            baseDelay = sv.zoomScale > 1.35 ? 0.05 : 0.03
+        } else if stillMoving {
+            baseDelay = 0.06
+        } else {
+            baseDelay = sv.zoomScale > 1.35 ? 0.09 : 0.05
+        }
         let delay = max(baseDelay, remainingCooldown + 0.04)
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.isTabActive else { return }
@@ -944,6 +993,7 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self] in
                 guard let self else { return }
                 self.inkSyncRevision &+= 1
+                PresentationCenter.shared.invalidateScrollBackdrop()
                 let rev = self.inkSyncRevision
                 for i in self.projectedPendingItems.indices {
                     if syncedIDs.contains(self.projectedPendingItems[i].id)
@@ -1012,6 +1062,7 @@ final class WebEditorViewController: UIViewController, DocumentTabViewController
         lastSnapshotViewport = nil
         projectedPendingItems.removeAll()
         clearLiveMediaState()
+        PresentationCenter.shared.invalidateScrollBackdrop()
         domRefreshWork?.cancel()
         domRefreshWork = nil
         inkSettleRefreshWork?.cancel()
@@ -3341,13 +3392,15 @@ extension WebEditorViewController: PresentationContentSource {
                 isLocalizedRegion: isLocalized
             )
         }
-        let base: TimeInterval
         if isMoving {
-            base = zoom > 1.35 ? 0.65 : 0.28
-        } else {
-            base = 0.08
+            return ProjectionRenderBudget.scrollMotionMinimumInterval(
+                averageCaptureDuration: projectionCaptureCostAverage,
+                zoomScale: zoom,
+                hasUncoveredEdge: hasUncoveredScrollEdge(),
+                memoryPressure: PresentationCenter.shared.isUnderMemoryPressure
+            )
         }
-        return max(base, ProjectionRenderBudget.minimumInterval(
+        return max(0.08, ProjectionRenderBudget.minimumInterval(
             averageCaptureDuration: projectionCaptureCostAverage,
             zoomScale: zoom
         ))
@@ -3365,6 +3418,15 @@ extension WebEditorViewController: PresentationContentSource {
             return .identity
         }
         return ProjectionViewportPreview.transformInCapturePoints(from: captured, to: live)
+    }
+    var lastCapturedProjectionViewport: ProjectionViewportSnapshot? {
+        session.isScratchpadOpen ? nil : lastSnapshotViewport
+    }
+    var liveProjectionViewport: ProjectionViewportSnapshot? {
+        session.isScratchpadOpen ? nil : currentViewportSnapshot()
+    }
+    var projectionBackdropColor: UIColor {
+        bridge.pageBackgroundColor
     }
 
     private func localizedAnimationCaptureRect(within htmlCapture: CGRect) -> CGRect? {
@@ -3412,6 +3474,7 @@ extension WebEditorViewController: PresentationContentSource {
         let rectInCapture = regionRect.offsetBy(dx: -htmlCapture.minX, dy: -htmlCapture.minY)
         let sourceSize = htmlCapture.size
         let startedAt = CFAbsoluteTimeGetCurrent()
+        hasActiveLiveMediaState = true
         webView.takeSnapshot(with: config) { [weak self] image, _ in
             if let self {
                 self.patchCaptureCostAverage = ProjectionRenderBudget.updatedAverage(
@@ -3447,18 +3510,53 @@ extension WebEditorViewController: PresentationContentSource {
         )
     }
 
-    private func pushProjectionPreviewTransform() {
+    private func pushProjectionLiveViewport() {
         guard isTabActive, PresentationCenter.shared.isShowingContentOnly else { return }
-        PresentationCenter.shared.updatePreviewTransform(currentProjectionPreviewTransform)
+        if !session.isScratchpadOpen, let live = currentViewportSnapshot() {
+            PresentationCenter.shared.updateLiveViewport(live, primaryTransform: currentProjectionPreviewTransform)
+        } else {
+            PresentationCenter.shared.updatePreviewTransform(currentProjectionPreviewTransform)
+        }
+    }
+
+    private func currentScrollCoverages() -> (effective: CGFloat, primary: CGFloat)? {
+        guard !session.isScratchpadOpen, let live = currentViewportSnapshot() else {
+            return nil
+        }
+        let activeTiles = PresentationCenter.shared.activeScrollTileViewports
+        let snapshots = activeTiles.isEmpty ? (lastSnapshotViewport.map { [$0] } ?? []) : activeTiles
+        guard !snapshots.isEmpty else { return nil }
+        let effective = ProjectionViewportPreview.combinedCoverageRatio(from: snapshots, to: live)
+        let primary: CGFloat
+        if let last = lastSnapshotViewport {
+            primary = ProjectionViewportPreview.coverageRatio(from: last, to: live)
+        } else {
+            primary = effective
+        }
+        return (effective, primary)
+    }
+
+    private func hasUncoveredScrollEdge() -> Bool {
+        guard !session.isScratchpadOpen else { return true }
+        guard let cov = currentScrollCoverages() else { return true }
+        // Trigger fast motion capture as soon as a thin blank edge (~4% at 1x, ~9% when zoomed)
+        // enters the external screen instead of letting 28–55% white area accumulate.
+        let threshold: CGFloat = webView.scrollView.zoomScale > 1.35 ? 0.91 : 0.96
+        return cov.effective < threshold
     }
 
     private func needsMotionCatchUpSnapshot() -> Bool {
         guard !session.isScratchpadOpen else { return true }
-        guard let captured = lastSnapshotViewport, let live = currentViewportSnapshot() else {
+        guard let cov = currentScrollCoverages() else { return true }
+        let zoom = webView.scrollView.zoomScale
+        let uncoveredThreshold: CGFloat = zoom > 1.35 ? 0.91 : 0.96
+        if cov.effective < uncoveredThreshold {
             return true
         }
-        let coverage = ProjectionViewportPreview.coverageRatio(from: captured, to: live)
-        return webView.scrollView.zoomScale > 1.35 ? (coverage < 0.45) : (coverage < 0.72)
+        // When cached scroll backdrop tiles already fill 100% of the viewport (zero white),
+        // refresh gently once scrolling moves far enough from the primary snapshot to keep sticky headers fresh.
+        let primaryRefreshThreshold: CGFloat = zoom > 1.35 ? 0.35 : 0.55
+        return cov.primary < primaryRefreshThreshold
     }
 
     private func recordProjectionCaptureCost(_ duration: TimeInterval) {
@@ -3471,12 +3569,22 @@ extension WebEditorViewController: PresentationContentSource {
     private func projectionSnapshotWidth(forCaptureWidth width: CGFloat) -> Double {
         let center = PresentationCenter.shared
         let sv = webView.scrollView
-        let scale = ProjectionRenderBudget.snapshotWidthScale(
-            averageCaptureDuration: projectionCaptureCostAverage,
-            isMoving: sv.isDragging || sv.isDecelerating || prefersContinuousProjectionRefresh,
-            memoryPressure: center.isUnderMemoryPressure,
-            zoomScale: Double(sv.zoomScale)
-        )
+        let isScrolling = sv.isDragging || sv.isDecelerating
+        let scale: Double
+        if isScrolling {
+            scale = ProjectionRenderBudget.scrollMotionSnapshotWidthScale(
+                averageCaptureDuration: projectionCaptureCostAverage,
+                memoryPressure: center.isUnderMemoryPressure,
+                zoomScale: Double(sv.zoomScale)
+            )
+        } else {
+            scale = ProjectionRenderBudget.snapshotWidthScale(
+                averageCaptureDuration: projectionCaptureCostAverage,
+                isMoving: prefersContinuousProjectionRefresh,
+                memoryPressure: center.isUnderMemoryPressure,
+                zoomScale: Double(sv.zoomScale)
+            )
+        }
         return ProjectionRenderBudget.snapshotWidthPoints(
             captureWidth: Double(width),
             preferredMaxWidth: center.preferredSnapshotMaxWidthPoints,
@@ -3492,7 +3600,7 @@ extension WebEditorViewController: PresentationContentSource {
             lastSnapshotViewport = nil
             projectedPendingItems.removeAll()
         } else {
-            pushProjectionPreviewTransform()
+            pushProjectionLiveViewport()
         }
     }
 

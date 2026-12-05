@@ -17,6 +17,12 @@ protocol PresentationContentSource: AnyObject {
     /// GPU preview transform (in `captureRect`-point coordinates) mapping the last captured snapshot
     /// onto the live scroll/zoom viewport while snapshots are deferred or in flight.
     var currentProjectionPreviewTransform: CGAffineTransform { get }
+    /// Snapshot viewport matching the latest captured frame (`nil` for PDFs / non-scroll-tiled sources).
+    var lastCapturedProjectionViewport: ProjectionViewportSnapshot? { get }
+    /// Current live scroll/zoom viewport (`nil` for PDFs / non-scroll-tiled sources).
+    var liveProjectionViewport: ProjectionViewportSnapshot? { get }
+    /// Document backdrop color used behind uncovered edges while scrolling (matches HTML page theme).
+    var projectionBackdropColor: UIColor { get }
     /// Called when the external display connects, disconnects, resizes, or changes fill mode.
     func presentationViewportDidChange()
     /// Optional fast localized patch capture (e.g. animating SVG 3D diagram) that updates only the
@@ -32,6 +38,9 @@ extension PresentationContentSource {
     var minimumProjectionCaptureInterval: TimeInterval { 0 }
     var minimumForcedProjectionCaptureInterval: TimeInterval { 0 }
     var currentProjectionPreviewTransform: CGAffineTransform { .identity }
+    var lastCapturedProjectionViewport: ProjectionViewportSnapshot? { nil }
+    var liveProjectionViewport: ProjectionViewportSnapshot? { nil }
+    var projectionBackdropColor: UIColor { .white }
     func capturePresentationPatch(completion: @escaping (LiveMediaOverlayFrame?) -> Void) -> Bool { false }
 }
 
@@ -173,6 +182,61 @@ enum ProjectionRenderBudget {
         zoomScale > 1.25 ? 0.42 : 0.25
     }
 
+    /// Lighter snapshot width scale during active HTML scrolling so each moving frame rasterizes
+    /// faster (smaller IOSurface & GPU copy); the post-scroll settle frame immediately restores full
+    /// sharpness via `snapshotWidthScale(..., isMoving: false)`.
+    static func scrollMotionSnapshotWidthScale(averageCaptureDuration avg: TimeInterval,
+                                               memoryPressure: Bool,
+                                               zoomScale: Double = 1.0) -> Double {
+        var scale = snapshotWidthScale(
+            averageCaptureDuration: avg,
+            isMoving: true,
+            memoryPressure: memoryPressure,
+            zoomScale: zoomScale
+        )
+        if zoomScale >= 2.2 {
+            scale = min(scale, 0.50)
+        } else if zoomScale >= 1.35 {
+            scale = min(scale, 0.55)
+        } else {
+            scale = min(scale, 0.58)
+        }
+        return scale
+    }
+
+    /// Adaptive capture spacing while actively scrolling an HTML page.
+    ///
+    /// When unseen content enters the viewport (`hasUncoveredEdge == true`), spacing tracks actual
+    /// measured snapshot duration at a bounded render-server duty cycle rather than an artificial
+    /// 280–650 ms floor — keeping normal 1x scrolling at ~10–16 fps while automatically backing off
+    /// on heavy or deeply zoomed pages so AirPlay never disconnects.
+    static func scrollMotionMinimumInterval(averageCaptureDuration avg: TimeInterval,
+                                            zoomScale: Double = 1.0,
+                                            hasUncoveredEdge: Bool = true,
+                                            memoryPressure: Bool = false) -> TimeInterval {
+        if memoryPressure {
+            let duty = avg > 0 ? min(avg / 0.20, maxIntervalSeconds) : 0
+            return max(0.26, duty)
+        }
+        if !hasUncoveredEdge {
+            // Cached scroll backdrop already covers 100% of the viewport (zero white edge);
+            // only refresh gently to keep sticky headers and sharpness up to date.
+            let duty = avg > 0 ? min(avg / maxDutyCycle, maxIntervalSeconds) : 0
+            let floor: TimeInterval = zoomScale > 2.2 ? 0.45 : (zoomScale > 1.35 ? 0.30 : 0.18)
+            return max(floor, duty)
+        }
+        if zoomScale <= 1.35 {
+            let duty = avg > 0 ? min(avg / 0.35, 0.45) : 0
+            return max(0.055, duty)
+        } else if zoomScale <= 2.2 {
+            let duty = avg > 0 ? min(avg / 0.28, 0.65) : 0
+            return max(0.11, duty)
+        } else {
+            let duty = avg > 0 ? min(avg / maxDutyCycle, maxIntervalSeconds) : 0
+            return max(0.24, duty)
+        }
+    }
+
     /// Capture spacing during active SVG/DOM 3D animations. Localized sub-rect patches snapshot a
     /// small fraction of the screen so they can run smoothly (~15-22 fps) without stalling AirPlay.
     static func animationRegionMinimumInterval(averageCaptureDuration avg: TimeInterval,
@@ -247,6 +311,82 @@ enum ProjectionViewportPreview {
         return min(1, max(0, (overlap.width * overlap.height) / liveArea))
     }
 
+    /// Exact fraction in `[0, 1]` of `live.captureRect` covered by the union of `snapshots`
+    /// (primary + cached scroll backdrop tiles). Exact for 1D vertical/horizontal scroll and 2D
+    /// zoomed panning via an X-strip interval sweep (`snapshots.count <= 6`, O(1) cost).
+    static func combinedCoverageRatio(from snapshots: [ProjectionViewportSnapshot],
+                                      to live: ProjectionViewportSnapshot) -> CGFloat {
+        let liveBox = CGRect(origin: .zero, size: live.captureRect.size)
+        let liveArea = liveBox.width * liveBox.height
+        guard liveArea > 1 else { return 1 }
+
+        var clipped: [CGRect] = []
+        clipped.reserveCapacity(snapshots.count)
+        for snap in snapshots {
+            if abs(snap.captureRect.width - live.captureRect.width) > 2
+                || abs(snap.captureRect.height - live.captureRect.height) > 2 {
+                continue
+            }
+            let t = transformInCapturePoints(from: snap, to: live)
+            let mapped = CGRect(
+                x: t.tx,
+                y: t.ty,
+                width: snap.captureRect.width * t.a,
+                height: snap.captureRect.height * t.d
+            )
+            let overlap = liveBox.intersection(mapped)
+            if !overlap.isNull, overlap.width > 0.01, overlap.height > 0.01 {
+                if (overlap.width * overlap.height) >= liveArea * 0.999 {
+                    return 1
+                }
+                clipped.append(overlap)
+            }
+        }
+        guard !clipped.isEmpty else { return 0 }
+        if clipped.count == 1 {
+            return min(1, max(0, (clipped[0].width * clipped[0].height) / liveArea))
+        }
+
+        var xs: [CGFloat] = []
+        xs.reserveCapacity(clipped.count * 2)
+        for r in clipped {
+            xs.append(r.minX)
+            xs.append(r.maxX)
+        }
+        xs.sort()
+
+        var coveredArea: CGFloat = 0
+        for i in 0..<(xs.count - 1) {
+            let x0 = xs[i]
+            let x1 = xs[i + 1]
+            let dx = x1 - x0
+            guard dx > 0.01 else { continue }
+            let midX = (x0 + x1) * 0.5
+            var intervals: [(CGFloat, CGFloat)] = []
+            for r in clipped where r.minX <= midX && r.maxX >= midX {
+                intervals.append((r.minY, r.maxY))
+            }
+            guard !intervals.isEmpty else { continue }
+            intervals.sort { $0.0 < $1.0 }
+            var curStart = intervals[0].0
+            var curEnd = intervals[0].1
+            var ySum: CGFloat = 0
+            for j in 1..<intervals.count {
+                let next = intervals[j]
+                if next.0 <= curEnd {
+                    curEnd = max(curEnd, next.1)
+                } else {
+                    ySum += curEnd - curStart
+                    curStart = next.0
+                    curEnd = next.1
+                }
+            }
+            ySum += curEnd - curStart
+            coveredArea += dx * ySum
+        }
+        return min(1, max(0, coveredArea / liveArea))
+    }
+
     /// Converts a capture-point transform into the external display container's coordinate space.
     static func transformForDisplay(captureTransform: CGAffineTransform,
                                     captureSize: CGSize,
@@ -265,6 +405,67 @@ enum ProjectionViewportPreview {
             tx: captureTransform.tx * sx,
             ty: captureTransform.ty * sy
         )
+    }
+}
+
+/// Pure retention & deduplication policy for the bounded scroll-history backdrop cache.
+/// Keeps recently captured HTML viewports behind the active snapshot so scrolling back and forth
+/// renders at 60 fps with zero white edges while strictly bounding iPad RAM usage.
+enum ProjectionScrollBackdropPolicy {
+    static let maxTilesNormal: Int = 5
+    static let maxTilesZoomed: Int = 3
+
+    static func maxTileCount(zoomScale: CGFloat, memoryPressure: Bool) -> Int {
+        if memoryPressure { return 0 }
+        return zoomScale > 1.35 ? maxTilesZoomed : maxTilesNormal
+    }
+
+    static func isCompatible(_ a: ProjectionViewportSnapshot, with b: ProjectionViewportSnapshot) -> Bool {
+        guard a.zoomScale > 0.01, b.zoomScale > 0.01 else { return false }
+        if abs(a.zoomScale - b.zoomScale) > 0.015 { return false }
+        if abs(a.captureRect.width - b.captureRect.width) > 2
+            || abs(a.captureRect.height - b.captureRect.height) > 2 {
+            return false
+        }
+        return true
+    }
+
+    /// Returns `true` when two snapshots at the same zoom cover nearly the same region, so the
+    /// newer snapshot replaces the older one in place instead of consuming an extra cache slot.
+    static func isNearDuplicate(_ existing: ProjectionViewportSnapshot,
+                                of candidate: ProjectionViewportSnapshot) -> Bool {
+        guard isCompatible(existing, with: candidate) else { return false }
+        let dx = abs(existing.contentOffset.x - candidate.contentOffset.x)
+        let dy = abs(existing.contentOffset.y - candidate.contentOffset.y)
+        return dx < candidate.captureRect.width * 0.22 && dy < candidate.captureRect.height * 0.22
+    }
+
+    /// Inserts `outgoing` into `existing` (ordered oldest -> newest), discarding incompatible tiles,
+    /// replacing near-duplicates in place, and evicting the tile farthest from `live` past `maxCount`.
+    static func updatedEntries<T>(_ existing: [(viewport: ProjectionViewportSnapshot, payload: T)],
+                                  adding outgoing: (viewport: ProjectionViewportSnapshot, payload: T),
+                                  relativeTo live: ProjectionViewportSnapshot,
+                                  maxCount: Int) -> [(viewport: ProjectionViewportSnapshot, payload: T)] {
+        guard maxCount > 0, isCompatible(outgoing.viewport, with: live) else { return [] }
+        var kept = existing.filter { item in
+            isCompatible(item.viewport, with: live) && !isNearDuplicate(item.viewport, of: outgoing.viewport)
+        }
+        kept.append(outgoing)
+        while kept.count > maxCount {
+            var farthestIndex = 0
+            var farthestDistSq: CGFloat = -1
+            for (i, item) in kept.enumerated() {
+                let dx = item.viewport.contentOffset.x - live.contentOffset.x
+                let dy = item.viewport.contentOffset.y - live.contentOffset.y
+                let distSq = dx * dx + dy * dy
+                if distSq > farthestDistSq {
+                    farthestDistSq = distSq
+                    farthestIndex = i
+                }
+            }
+            kept.remove(at: farthestIndex)
+        }
+        return kept
     }
 }
 
@@ -558,6 +759,7 @@ final class PresentationCenter: ObservableObject {
             guard isFrozen != oldValue else { return }
             if isFrozen {
                 displayLink?.isPaused = true
+                presenter?.resetScrollBackdropState()
                 presenter?.updateLiveMediaOverlays([])
                 presenter?.updateLiveOverlay(.empty)
             } else {
@@ -674,6 +876,7 @@ final class PresentationCenter: ObservableObject {
         let now = CFAbsoluteTimeGetCurrent()
         memoryPressureUntil = now + 8.0
         nextAllowedCaptureAt = max(nextAllowedCaptureAt, now + 0.6)
+        presenter?.clearBackdropTiles()
     }
 
     /// Optimal backing scale factor for PDF projection capture matching the external display's actual
@@ -860,6 +1063,7 @@ final class PresentationCenter: ObservableObject {
     func setContentSource(_ source: PresentationContentSource) {
         contentSource = source
         previewTransform = .identity
+        presenter?.resetScrollBackdropState()
         presenter?.updatePreviewTransform(.identity)
         presenter?.updateLiveMediaOverlays([])
         cancelInFlightCapture()
@@ -876,6 +1080,7 @@ final class PresentationCenter: ObservableObject {
         guard contentSource === source else { return }
         contentSource = nil
         previewTransform = .identity
+        presenter?.resetScrollBackdropState()
         presenter?.updatePreviewTransform(.identity)
         presenter?.updateLiveMediaOverlays([])
         cancelInFlightCapture()
@@ -910,6 +1115,24 @@ final class PresentationCenter: ObservableObject {
         presenter?.updatePreviewTransform(transform)
     }
 
+    /// Updates both the primary image and any cached scroll-history backdrop tiles on the external
+    /// display at 60 fps as the user scrolls or zooms.
+    func updateLiveViewport(_ live: ProjectionViewportSnapshot, primaryTransform: CGAffineTransform) {
+        previewTransform = primaryTransform
+        guard isShowingContentOnly, !isFrozen else { return }
+        presenter?.updateLiveViewport(live, primaryTransform: primaryTransform)
+    }
+
+    /// Drops cached scroll-history backdrop tiles (e.g. after DOM mutation, ink change, or zoom).
+    func invalidateScrollBackdrop() {
+        presenter?.clearBackdropTiles()
+    }
+
+    /// Viewports currently backed on the external display (primary snapshot + cached scroll tiles).
+    var activeScrollTileViewports: [ProjectionViewportSnapshot] {
+        presenter?.activeScrollTileViewports ?? []
+    }
+
     /// Pushes hardware-composited live `<canvas>` or localized SVG animation frames directly onto
     /// the external display without touching `WKWebView.takeSnapshot` on the full page.
     func updateLiveMediaOverlays(_ frames: [LiveMediaOverlayFrame]) {
@@ -932,6 +1155,15 @@ final class PresentationCenter: ObservableObject {
                 applyLoopMode(.active, to: link)
             }
         }
+    }
+
+    /// Wakes the projection loop and immediately dispatches a budgeted motion capture when
+    /// backpressure allows it, avoiding up to 42 ms of DisplayLink tick wait when scrolling
+    /// exposes unseen HTML content.
+    func requestMotionCaptureIfReady() {
+        markContentActive()
+        guard presenter != nil, !isFrozen else { return }
+        captureNextFrame(force: false)
     }
 
     /// Coalesces refresh requests onto the next DisplayLink tick instead of triggering synchronous
@@ -1131,9 +1363,26 @@ final class PresentationCenter: ObservableObject {
                 guard !self.isFrozen else { return }
                 guard let image, size.width > 0, size.height > 0 else { return }
                 guard self.isShowingContentOnly else { return }
+                let capturedViewport = self.contentSource?.lastCapturedProjectionViewport
+                let liveViewport = self.contentSource?.liveProjectionViewport
                 let nextTransform = self.contentSource?.currentProjectionPreviewTransform ?? .identity
+                let backdropColor = self.contentSource?.projectionBackdropColor ?? .white
+                let maxBackdrop = liveViewport.map {
+                    ProjectionScrollBackdropPolicy.maxTileCount(
+                        zoomScale: $0.zoomScale,
+                        memoryPressure: self.isUnderMemoryPressure
+                    )
+                } ?? 0
                 self.previewTransform = nextTransform
-                self.presenter?.show(image: image, sourceSize: size, previewTransform: nextTransform)
+                self.presenter?.show(
+                    image: image,
+                    sourceSize: size,
+                    previewTransform: nextTransform,
+                    capturedViewport: capturedViewport,
+                    liveViewport: liveViewport,
+                    maxBackdropTiles: maxBackdrop,
+                    backdropColor: backdropColor
+                )
             }
             return
         }
@@ -1209,7 +1458,18 @@ final class PresentationViewController: UIViewController {
     }
     var onBoundsChanged: (() -> Void)?
 
+    private struct ScrollBackdropEntry {
+        let viewport: ProjectionViewportSnapshot
+        let image: CGImage
+        let layer: CALayer
+    }
+
     private let imageClipContainer = UIView()
+    private let backdropContainer = CALayer()
+    private var backdropEntries: [ScrollBackdropEntry] = []
+    private var primaryViewport: ProjectionViewportSnapshot?
+    private var lastLiveViewport: ProjectionViewportSnapshot?
+    private var allowArchivingCurrentPrimary: Bool = false
     private let imageView = UIImageView()
     private let liveMediaContainer = CALayer()
     private var liveMediaLayers: [String: CALayer] = [:]
@@ -1245,6 +1505,9 @@ final class PresentationViewController: UIViewController {
         imageClipContainer.clipsToBounds = true
         imageClipContainer.isHidden = true
         view.addSubview(imageClipContainer)
+
+        backdropContainer.masksToBounds = true
+        imageClipContainer.layer.addSublayer(backdropContainer)
 
         imageView.contentMode = .scaleToFill
         imageView.backgroundColor = .white
@@ -1349,17 +1612,71 @@ final class PresentationViewController: UIViewController {
         updateContentGeometry()
     }
 
+    var activeScrollTileViewports: [ProjectionViewportSnapshot] {
+        var result: [ProjectionViewportSnapshot] = []
+        if let primary = primaryViewport {
+            result.append(primary)
+        }
+        result.append(contentsOf: backdropEntries.map(\.viewport))
+        return result
+    }
+
+    func clearBackdropTiles() {
+        allowArchivingCurrentPrimary = false
+        guard !backdropEntries.isEmpty else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        clearBackdropTilesInTransaction()
+        CATransaction.commit()
+    }
+
+    func resetScrollBackdropState() {
+        primaryViewport = nil
+        lastLiveViewport = nil
+        clearBackdropTiles()
+    }
+
+    private func clearBackdropTilesInTransaction() {
+        for entry in backdropEntries {
+            entry.layer.removeFromSuperlayer()
+        }
+        backdropEntries.removeAll()
+    }
+
     func show(image: UIImage, sourceSize: CGSize, previewTransform: CGAffineTransform = .identity,
-              clearLiveMedia: Bool = true) {
+              clearLiveMedia: Bool = true,
+              capturedViewport: ProjectionViewportSnapshot? = nil,
+              liveViewport: ProjectionViewportSnapshot? = nil,
+              maxBackdropTiles: Int = 0,
+              backdropColor: UIColor = .white) {
         let sizeChanged = abs(self.sourceSize.width - sourceSize.width) > 0.5
             || abs(self.sourceSize.height - sourceSize.height) > 0.5
+        let outgoingImage = allowArchivingCurrentPrimary ? imageView.image?.cgImage : nil
+        let outgoingViewport = allowArchivingCurrentPrimary ? primaryViewport : nil
         self.sourceSize = sourceSize
         self.currentPreviewCaptureTransform = previewTransform
+        self.primaryViewport = capturedViewport
+        self.lastLiveViewport = liveViewport ?? capturedViewport
+        self.allowArchivingCurrentPrimary = (capturedViewport != nil)
         let target = PresentationLayout.frame(for: sourceSize, in: view.bounds, mode: fillMode)
         let geometryChanged = sizeChanged || lastTargetFrame != target || lastTargetFrame.isEmpty
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        if imageClipContainer.backgroundColor != backdropColor {
+            imageClipContainer.backgroundColor = backdropColor
+        }
+        if imageView.backgroundColor != backdropColor {
+            imageView.backgroundColor = backdropColor
+        }
+        updateBackdropCacheInTransaction(
+            outgoingImage: outgoingImage,
+            outgoingViewport: outgoingViewport,
+            nextViewport: capturedViewport,
+            liveViewport: self.lastLiveViewport,
+            maxBackdropTiles: maxBackdropTiles,
+            targetSize: target.size
+        )
         imageView.image = image
         imageClipContainer.isHidden = false
         if clearLiveMedia && !lastLiveMediaFrames.isEmpty {
@@ -1374,6 +1691,57 @@ final class PresentationViewController: UIViewController {
 
         if geometryChanged {
             applyOverlay()
+        }
+    }
+
+    private func updateBackdropCacheInTransaction(outgoingImage: CGImage?,
+                                                  outgoingViewport: ProjectionViewportSnapshot?,
+                                                  nextViewport: ProjectionViewportSnapshot?,
+                                                  liveViewport: ProjectionViewportSnapshot?,
+                                                  maxBackdropTiles: Int,
+                                                  targetSize: CGSize) {
+        guard let nextViewport, let liveViewport, maxBackdropTiles > 0,
+              targetSize.width > 0, targetSize.height > 0 else {
+            if !backdropEntries.isEmpty {
+                clearBackdropTilesInTransaction()
+            }
+            return
+        }
+        // Drop cached tiles whenever the new snapshot has a different zoom scale or capture size.
+        if !backdropEntries.isEmpty,
+           !backdropEntries.allSatisfy({ ProjectionScrollBackdropPolicy.isCompatible($0.viewport, with: liveViewport) }) {
+            clearBackdropTilesInTransaction()
+        }
+        guard let outgoingImage, let outgoingViewport,
+              outgoingViewport != nextViewport,
+              ProjectionScrollBackdropPolicy.isCompatible(outgoingViewport, with: liveViewport) else {
+            return
+        }
+        let existingPairs: [(viewport: ProjectionViewportSnapshot, payload: ScrollBackdropEntry)] =
+            backdropEntries.map { ($0.viewport, $0) }
+        let newLayer = CALayer()
+        newLayer.anchorPoint = .zero
+        newLayer.position = .zero
+        newLayer.bounds = CGRect(origin: .zero, size: targetSize)
+        newLayer.contentsGravity = .resize
+        newLayer.contents = outgoingImage
+        newLayer.isHidden = true
+        let newEntry = ScrollBackdropEntry(viewport: outgoingViewport, image: outgoingImage, layer: newLayer)
+        let updated = ProjectionScrollBackdropPolicy.updatedEntries(
+            existingPairs,
+            adding: (outgoingViewport, newEntry),
+            relativeTo: liveViewport,
+            maxCount: maxBackdropTiles
+        )
+        let keptLayerIDs = Set(updated.map { ObjectIdentifier($0.payload.layer) })
+        for old in backdropEntries where !keptLayerIDs.contains(ObjectIdentifier(old.layer)) {
+            old.layer.removeFromSuperlayer()
+        }
+        backdropEntries = updated.map(\.payload)
+        for entry in backdropEntries {
+            if entry.layer.superlayer !== backdropContainer {
+                backdropContainer.addSublayer(entry.layer)
+            }
         }
     }
 
@@ -1447,6 +1815,18 @@ final class PresentationViewController: UIViewController {
         CATransaction.commit()
     }
 
+    func updateLiveViewport(_ live: ProjectionViewportSnapshot, primaryTransform: CGAffineTransform) {
+        let changed = (lastLiveViewport != live) || (currentPreviewCaptureTransform != primaryTransform)
+        guard changed else { return }
+        lastLiveViewport = live
+        currentPreviewCaptureTransform = primaryTransform
+        guard !imageClipContainer.isHidden, lastTargetFrame.width > 0, lastTargetFrame.height > 0 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        applyPreviewTransformInTransaction()
+        CATransaction.commit()
+    }
+
     func updateLiveOverlay(_ state: LiveOverlayState) {
         lastOverlay = state
         applyOverlay()
@@ -1466,6 +1846,12 @@ final class PresentationViewController: UIViewController {
         guard target.width > 0, target.height > 0 else { return }
         lastTargetFrame = target
         imageClipContainer.frame = target
+        backdropContainer.frame = CGRect(origin: .zero, size: target.size)
+        for entry in backdropEntries {
+            entry.layer.setAffineTransform(.identity)
+            entry.layer.bounds = CGRect(origin: .zero, size: target.size)
+            entry.layer.position = .zero
+        }
         imageView.layer.setAffineTransform(.identity)
         imageView.layer.bounds = CGRect(origin: .zero, size: target.size)
         imageView.layer.position = .zero
@@ -1493,6 +1879,55 @@ final class PresentationViewController: UIViewController {
             displaySize: imageClipContainer.bounds.size
         )
         imageView.layer.setAffineTransform(displayTransform)
+
+        guard !backdropEntries.isEmpty else { return }
+        guard let live = lastLiveViewport,
+              live.captureRect.width > 1, live.captureRect.height > 1 else {
+            for entry in backdropEntries {
+                entry.layer.isHidden = true
+            }
+            return
+        }
+        let liveBox = CGRect(origin: .zero, size: live.captureRect.size)
+        let primaryMapped = CGRect(
+            x: currentPreviewCaptureTransform.tx,
+            y: currentPreviewCaptureTransform.ty,
+            width: sourceSize.width * currentPreviewCaptureTransform.a,
+            height: sourceSize.height * currentPreviewCaptureTransform.d
+        )
+        // When the primary snapshot covers the entire live viewport, hide all backdrop layers (zero overdraw).
+        if primaryMapped.contains(liveBox.insetBy(dx: 0.5, dy: 0.5)) {
+            for entry in backdropEntries {
+                entry.layer.isHidden = true
+            }
+            return
+        }
+        for entry in backdropEntries {
+            guard ProjectionScrollBackdropPolicy.isCompatible(entry.viewport, with: live) else {
+                entry.layer.isHidden = true
+                continue
+            }
+            let tileCaptureT = ProjectionViewportPreview.transformInCapturePoints(from: entry.viewport, to: live)
+            let tileMapped = CGRect(
+                x: tileCaptureT.tx,
+                y: tileCaptureT.ty,
+                width: entry.viewport.captureRect.width * tileCaptureT.a,
+                height: entry.viewport.captureRect.height * tileCaptureT.d
+            )
+            let visiblePart = tileMapped.intersection(liveBox)
+            if visiblePart.isNull || visiblePart.width < 0.5 || visiblePart.height < 0.5
+                || primaryMapped.contains(visiblePart) {
+                entry.layer.isHidden = true
+                continue
+            }
+            let tileDisplayT = ProjectionViewportPreview.transformForDisplay(
+                captureTransform: tileCaptureT,
+                captureSize: sourceSize,
+                displaySize: imageClipContainer.bounds.size
+            )
+            entry.layer.setAffineTransform(tileDisplayT)
+            entry.layer.isHidden = false
+        }
     }
 
     private func applyOverlay() {
