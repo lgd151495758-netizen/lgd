@@ -428,8 +428,9 @@ final class PresentationCenter: ObservableObject {
         }
     }
 
-    /// On (default): interactive HTML is composited onto the external display by the system render
-    /// server through a live portal (no screenshots). Off: budgeted snapshot projection (compatibility).
+    /// On: interactive HTML is composited onto the external display by the system render server
+    /// through a live portal (no screenshots). Off (default until verified on the classroom setup):
+    /// budgeted snapshot projection.
     @Published var livePassthroughEnabled: Bool {
         didSet {
             defaults.set(livePassthroughEnabled, forKey: Self.livePassthroughKey)
@@ -437,6 +438,18 @@ final class PresentationCenter: ObservableObject {
             requestFrameRefresh()
         }
     }
+
+    /// Diagnostic portal source (not persisted) used to pinpoint a white external screen on-device.
+    @Published var portalDiagnostic: LivePortalDiagnostic = .off {
+        didSet {
+            guard portalDiagnostic != oldValue else { return }
+            updatePortalState(refreshAccessory: true)
+            requestFrameRefresh()
+        }
+    }
+
+    /// Human-readable live passthrough state shown in the projection popover.
+    @Published private(set) var portalStatus: String = "未开启"
 
     /// Whether this iPadOS exposes the portal mechanism required for live passthrough.
     var isLivePassthroughSupported: Bool { LivePortalBridge.isAvailable }
@@ -468,7 +481,7 @@ final class PresentationCenter: ObservableObject {
     private static let fillModeKey = "presentation.fillMode.v2"
     private static let smartPowerSavingKey = "presentation.smartPowerSaving.v1"
     private static let showGeometryToolsKey = "presentation.showGeometryTools.v1"
-    private static let livePassthroughKey = "presentation.livePassthrough.v1"
+    private static let livePassthroughKey = "presentation.livePassthrough.v2"
 
     private let defaults: UserDefaults
     private var externalWindow: UIWindow?
@@ -500,7 +513,7 @@ final class PresentationCenter: ObservableObject {
         contentOnly = defaults.object(forKey: Self.contentOnlyKey) as? Bool ?? true
         smartPowerSaving = defaults.object(forKey: Self.smartPowerSavingKey) as? Bool ?? true
         showGeometryToolsOnExternalDisplay = defaults.object(forKey: Self.showGeometryToolsKey) as? Bool ?? true
-        livePassthroughEnabled = defaults.object(forKey: Self.livePassthroughKey) as? Bool ?? true
+        livePassthroughEnabled = defaults.object(forKey: Self.livePassthroughKey) as? Bool ?? false
         if let raw = defaults.string(forKey: Self.fillModeKey), let saved = PresentationFillMode(rawValue: raw) {
             fillMode = saved
         } else {
@@ -826,12 +839,25 @@ final class PresentationCenter: ObservableObject {
         if isFrozen { return false }
         guard let presenter else {
             isPortalActive = false
+            setPortalStatus(livePassthroughEnabled ? "等待外接屏幕" : "未开启")
             return false
         }
-        guard livePassthroughEnabled, isShowingContentOnly,
-              let source = contentSource,
-              let descriptor = source.livePortalDescriptor(),
-              presenter.showPortal(descriptor) else {
+        let status: String
+        var descriptor: PresentationPortalDescriptor?
+        if !livePassthroughEnabled {
+            status = "未开启（使用截图投屏）"
+        } else if !isLivePassthroughSupported {
+            status = "系统不支持（已用截图投屏）"
+        } else if !isShowingContentOnly {
+            status = "等待「仅投内容」文档"
+        } else if let d = contentSource?.livePortalDescriptor() {
+            descriptor = d
+            status = "直通中 · 源：\(portalDiagnostic.displayName) · \(type(of: d.sourceView))"
+        } else {
+            status = "当前内容使用截图投屏"
+        }
+        guard let source = contentSource, let descriptor else {
+            setPortalStatus(status)
             if isPortalActive {
                 isPortalActive = false
                 presenter.hidePortal()
@@ -840,6 +866,16 @@ final class PresentationCenter: ObservableObject {
             }
             return false
         }
+        guard presenter.showPortal(descriptor) else {
+            setPortalStatus("创建传送门失败（已用截图投屏）")
+            if isPortalActive {
+                isPortalActive = false
+                requestFrameRefresh()
+            }
+            return false
+        }
+        setPortalStatus(status)
+        presenter.setPortalDiagnosticVisible(portalDiagnostic != .off)
         let becameActive = !isPortalActive
         if becameActive {
             isPortalActive = true
@@ -850,6 +886,10 @@ final class PresentationCenter: ObservableObject {
             presenter.setPortalAccessory(source.livePortalAccessory())
         }
         return true
+    }
+
+    private func setPortalStatus(_ text: String) {
+        if portalStatus != text { portalStatus = text }
     }
 
     private func freezePortalFrame(attempt: Int) {
@@ -1126,6 +1166,8 @@ final class PresentationViewController: UIViewController {
     private var lastPortalPlacement: PresentationPortalLayout.Placement?
     private let portalAccessoryView = UIImageView()
     private var portalAccessoryFrame: CGRect = .zero
+    /// Shown *behind* the portal: visible on the TV only if the portal composites nothing at all.
+    private let portalEmptyLabel = UILabel()
     private let overlayContainer = CALayer()
     private let geometryOverlayView = ProjectedGeometryOverlayView()
     private let standbyView = UIView()
@@ -1162,6 +1204,13 @@ final class PresentationViewController: UIViewController {
         portalHost.isUserInteractionEnabled = false
         portalHost.isHidden = true
         view.addSubview(portalHost)
+        portalEmptyLabel.text = "实时直通：传送门未合成任何画面"
+        portalEmptyLabel.font = .systemFont(ofSize: 30, weight: .semibold)
+        portalEmptyLabel.textColor = .white
+        portalEmptyLabel.textAlignment = .center
+        portalEmptyLabel.numberOfLines = 0
+        portalEmptyLabel.isHidden = true
+        portalHost.addSubview(portalEmptyLabel)
         portalAccessoryView.contentMode = .scaleToFill
         portalAccessoryView.isHidden = true
         portalHost.addSubview(portalAccessoryView)
@@ -1274,6 +1323,13 @@ final class PresentationViewController: UIViewController {
 
     var isPortalVisible: Bool { portalView != nil && !portalHost.isHidden }
 
+    /// Diagnostic look: grey host + "empty" caption behind the portal, so a portal that composites
+    /// nothing (grey + caption) is distinguishable from one that composites a blank white page.
+    func setPortalDiagnosticVisible(_ visible: Bool) {
+        portalEmptyLabel.isHidden = !visible
+        portalHost.backgroundColor = visible ? UIColor(white: 0.45, alpha: 1) : .white
+    }
+
     /// Shows (or re-targets / re-positions) the live portal. Returns `false` when the OS cannot create one.
     func showPortal(_ descriptor: PresentationPortalDescriptor) -> Bool {
         if portalView == nil || portalSource !== descriptor.sourceView {
@@ -1283,7 +1339,7 @@ final class PresentationViewController: UIViewController {
                 hidePortal()
                 return false
             }
-            portalHost.insertSubview(portal, at: 0)
+            portalHost.insertSubview(portal, aboveSubview: portalEmptyLabel)
             portalView = portal
             portalSource = descriptor.sourceView
             lastPortalPlacement = nil
@@ -1338,6 +1394,7 @@ final class PresentationViewController: UIViewController {
               ) else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        portalEmptyLabel.frame = portalHost.bounds.insetBy(dx: 24, dy: 24)
         if placement != lastPortalPlacement {
             portal.transform = .identity
             portal.bounds = placement.bounds

@@ -829,15 +829,16 @@ final class EfficiencyAndStabilityTests: XCTestCase {
                                                         captureSize: CGSize(width: 10, height: 10),
                                                         hostSize: CGSize(width: 10, height: 10)))
 
-        // 3. Live passthrough defaults on, persists, and sources default to snapshot mode (nil portal).
+        // 3. Live passthrough defaults OFF (experimental), persists, and sources default to snapshot mode.
         let suite = "live-portal-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite) ?? .standard
         defer { defaults.removePersistentDomain(forName: suite) }
         let center = PresentationCenter(defaults: defaults)
-        XCTAssertTrue(center.livePassthroughEnabled)
+        XCTAssertFalse(center.livePassthroughEnabled)
         XCTAssertFalse(center.isPortalActive, "no external display connected -> portal inactive")
-        center.livePassthroughEnabled = false
-        XCTAssertFalse(PresentationCenter(defaults: defaults).livePassthroughEnabled)
+        XCTAssertEqual(center.portalDiagnostic, .off)
+        center.livePassthroughEnabled = true
+        XCTAssertTrue(PresentationCenter(defaults: defaults).livePassthroughEnabled)
 
         final class SnapshotOnlySource: PresentationContentSource {
             let presentationView = UIView(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
